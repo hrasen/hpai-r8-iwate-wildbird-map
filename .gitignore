@@ -1,0 +1,11 @@
+.venv/
+tools/
+__pycache__/
+*.log
+*.bak
+*.tmp
+hpai_state.json
+iwate_state.json
+iwate_r8_wildbird_data.json
+moe_r8_wildbird_*.pdf
+iwate_pref_page.html
