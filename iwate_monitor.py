@@ -50,7 +50,12 @@ TEMPLATE_HTML = "iwate_map_template.html"
 OUTPUT_HTML = "index.html"
 LOG_FILE = "iwate_monitor.log"
 LOG_BACKUP_DAYS = 30
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; IwateWildbirdMonitor/1.0)"}
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/125.0 Safari/537.36"
+    )
+}
 SEASON_START_YEAR = 2026
 
 HTML_PLACEHOLDER = "/*__IWATE_DATA__*/ null"
