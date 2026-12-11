@@ -4,6 +4,5 @@ __pycache__/
 *.log
 *.bak
 *.tmp
-iwate_state.json
 moe_r8_wildbird_*.pdf
 iwate_pref_page.html
