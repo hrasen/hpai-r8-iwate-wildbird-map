@@ -844,15 +844,16 @@ def test_11_rare_species_three_state(tmp: Path) -> None:
 
 
 def test_12_manual_override_inherited_on_promotion(tmp: Path) -> None:
-    """(12) Manual override registered under pending attr key 'case:...' survives promotion to 'moe:60'."""
-    w = tmp / "t12"
+    """(12) Official 'pref:1' key survives promotion to 'moe:60'; attribute key applies on unique 1-match."""
+    # 12a: Official permanent key 'pref:1' survives pending -> confirmed (moe:60) promotion
+    w = tmp / "t12a"
     w.mkdir()
     manual_path = w / iwate_monitor.MANUAL_OVERRIDES_NAME
     manual_path.write_text(
         json.dumps(
             {
                 "cases": {
-                    "case:03201:2026-12-09:オオハクチョウ:1": {
+                    "pref:1": {
                         "note": "疑い時点で登録した手動確認注記。",
                         "links": [{"label": "報道発表", "url": "https://www.pref.iwate.jp/note.pdf"}],
                         "verified_at": "2026-12-11",
@@ -873,9 +874,11 @@ def test_12_manual_override_inherited_on_promotion(tmp: Path) -> None:
         moe_pdf_path=PRIMARY_MOE_PDF,
         moe_as_of_override="12月11日現在",
     )
-    assert r1["cases"][0]["key"] == "case:03201:2026-12-09:オオハクチョウ:1"
+    assert r1["cases"][0]["key"] == "pref:1"
+    assert "key_aliases" not in r1["cases"][0]
     assert r1["cases"][0]["manual"] is not None
     assert r1["cases"][0]["manual"]["note"] == "疑い時点で登録した手動確認注記。"
+    assert r1["meta"]["warnings"] == []
 
     # Step 2: Promoted to confirmed domestic #60
     pref_path = w / "pref_promoted.html"
@@ -899,10 +902,41 @@ def test_12_manual_override_inherited_on_promotion(tmp: Path) -> None:
         )
     c2 = r2["cases"][0]
     assert c2["key"] == "moe:60"
-    assert c2["manual"] is not None, "Manual override lost after promotion to moe:60!"
+    assert c2["manual"] is not None, "Manual override under pref:1 lost after promotion to moe:60!"
     assert c2["manual"]["note"] == "疑い時点で登録した手動確認注記。"
+    assert r2["meta"]["warnings"] == []
     assert manual_path.read_bytes() == orig_bytes
-    print("[PASS] (12) Manual override under pending 'case:...' key inherited after promotion to 'moe:60'")
+
+    # 12b: Attribute key 'case:03201:2026-12-09:オオハクチョウ' applies when exactly 1 case matches
+    w_b = tmp / "t12b"
+    w_b.mkdir()
+    manual_b = w_b / iwate_monitor.MANUAL_OVERRIDES_NAME
+    manual_b.write_text(
+        json.dumps(
+            {
+                "cases": {
+                    "case:03201:2026-12-09:オオハクチョウ": {
+                        "note": "属性キー単独一致注記。",
+                        "links": [],
+                        "verified_at": "2026-12-11",
+                    }
+                }
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    rb = iwate_monitor.run_monitor(
+        work_dir=w_b,
+        pref_html_path=PRIMARY_PREF_HTML,
+        moe_pdf_path=PRIMARY_MOE_PDF,
+        moe_as_of_override="12月11日現在",
+    )
+    assert rb["cases"][0]["manual"] is not None
+    assert rb["cases"][0]["manual"]["note"] == "属性キー単独一致注記。"
+    assert rb["meta"]["warnings"] == []
+    print("[PASS] (12) Official 'pref:1' key survived promotion to 'moe:60' and attribute key applied on unique 1-match")
 
 
 def test_13_municipality_summary_scope(tmp: Path) -> None:
@@ -941,7 +975,7 @@ def test_13_municipality_summary_scope(tmp: Path) -> None:
 
 
 def test_14_reordered_promotion_manual_override_isolation(tmp: Path) -> None:
-    """(14) REVIEW2 B: Same-day/muni/species multiple cases with reordered MOE promotion keep 'case:' manual override isolated."""
+    """(14) REVIEW2 B: Same-day/muni/species multiple cases with reordered MOE promotion keep 'pref:1' override isolated."""
     w = tmp / "t14"
     w.mkdir()
     manual_path = w / iwate_monitor.MANUAL_OVERRIDES_NAME
@@ -949,7 +983,7 @@ def test_14_reordered_promotion_manual_override_isolation(tmp: Path) -> None:
         json.dumps(
             {
                 "cases": {
-                    "case:03201:2026-12-09:オオハクチョウ:1": {
+                    "pref:1": {
                         "note": "県No.1専用",
                         "links": [{"label": "県No.1資料", "url": "https://www.pref.iwate.jp/no1.pdf"}],
                         "verified_at": "2026-12-11",
@@ -986,10 +1020,11 @@ def test_14_reordered_promotion_manual_override_isolation(tmp: Path) -> None:
             work_dir=w, pref_html_path=pref_p1, moe_pdf_path=dummy_pdf, moe_as_of_override="12月11日現在"
         )
     by_pno1 = {c["pref_no"]: c for c in r1["cases"]}
-    assert by_pno1["1"]["key"] == "case:03201:2026-12-09:オオハクチョウ:1"
+    assert by_pno1["1"]["key"] == "pref:1"
     assert by_pno1["1"]["manual"] is not None and by_pno1["1"]["manual"]["note"] == "県No.1専用"
-    assert by_pno1["2"]["key"] == "case:03201:2026-12-09:オオハクチョウ:2"
+    assert by_pno1["2"]["key"] == "pref:2"
     assert by_pno1["2"]["manual"] is None
+    assert r1["meta"]["warnings"] == []
 
     # Stage 2: MOE table reordered - first row is Pref No.2 promoted to domestic #61 / pref #2 (2 birds, confirmed),
     # second row is Pref No.1 still pending (1 bird)
@@ -1015,8 +1050,9 @@ def test_14_reordered_promotion_manual_override_isolation(tmp: Path) -> None:
     by_pno2 = {c["pref_no"]: c for c in r2["cases"]}
     assert by_pno2["2"]["key"] == "moe:61"
     assert by_pno2["2"]["manual"] is None, f"Stage 2: Pref No.2 (moe:61) stole Pref No.1 manual override: {by_pno2['2']['manual']}"
-    assert by_pno2["1"]["key"] == "case:03201:2026-12-09:オオハクチョウ:1", f"Stage 2: Pref No.1 key shifted to {by_pno2['1']['key']}"
+    assert by_pno2["1"]["key"] == "pref:1"
     assert by_pno2["1"]["manual"] is not None and by_pno2["1"]["manual"]["note"] == "県No.1専用"
+    assert r2["meta"]["warnings"] == []
 
     # Stage 3: Pref No.1 is also promoted to domestic #62 / pref #1 (1 bird, confirmed)
     pref_p3 = w / "pref3.html"
@@ -1040,12 +1076,12 @@ def test_14_reordered_promotion_manual_override_isolation(tmp: Path) -> None:
         )
     by_pno3 = {c["pref_no"]: c for c in r3["cases"]}
     assert by_pno3["1"]["key"] == "moe:62"
-    assert "case:03201:2026-12-09:オオハクチョウ:1" in by_pno3["1"]["key_aliases"]
     assert by_pno3["1"]["manual"] is not None and by_pno3["1"]["manual"]["note"] == "県No.1専用"
     assert by_pno3["2"]["key"] == "moe:61"
     assert by_pno3["2"]["manual"] is None
+    assert r3["meta"]["warnings"] == []
 
-    # Stage 4: Subsequent run keeps key_aliases and manual override intact
+    # Stage 4: Subsequent unchanged run keeps manual override intact
     with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf3):
         r4 = iwate_monitor.run_monitor(
             work_dir=w, pref_html_path=pref_p3, moe_pdf_path=dummy_pdf, moe_as_of_override="12月15日現在"
@@ -1055,9 +1091,10 @@ def test_14_reordered_promotion_manual_override_isolation(tmp: Path) -> None:
     assert by_pno4["1"]["manual"] is not None and by_pno4["1"]["manual"]["note"] == "県No.1専用"
     assert by_pno4["2"]["key"] == "moe:61"
     assert by_pno4["2"]["manual"] is None
+    assert r4["meta"]["warnings"] == []
 
     assert manual_path.read_bytes() == orig_bytes, "manual_overrides.json was modified!"
-    print("[PASS] (14) Reordered multi-case promotion kept 'case:' manual override isolated and inherited cleanly across 4 stages")
+    print("[PASS] (14) Reordered multi-case promotion kept 'pref:1' manual override isolated across 4 stages")
 
 
 def test_15_ambiguous_unnumbered_reconciliation(tmp: Path) -> None:
@@ -1134,9 +1171,9 @@ def test_15_ambiguous_unnumbered_reconciliation(tmp: Path) -> None:
     print("[PASS] (15) REVIEW3 C: Ambiguous multi-candidate unnumbered rows kept separate with '要確認' warning")
 
 
-def test_16_moe_only_reorder_and_promotion(tmp: Path) -> None:
-    """(16) REVIEW3 D: MOE-only similar 2 cases preserve key & note on reorder/promotion, or hold on full ambiguity."""
-    manual_doc = {
+def test_16_stateless_manual_override_moe_only(tmp: Path) -> None:
+    """(16) Stateless manual overrides on MOE-only cases: attribute key ignored on multi-match, applied on 1-match, official key always works."""
+    attr_manual = {
         "cases": {
             "case:03201:2026-12-09:オオハクチョウ:1": {
                 "note": "A専用",
@@ -1149,98 +1186,105 @@ def test_16_moe_only_reorder_and_promotion(tmp: Path) -> None:
     row_b = ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/7予定"]
     row_b_promoted = ["61例⽬", "12/9", "岩⼿県", "2例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/7予定"]
 
-    # 16a: Reorder B -> A (distinguishable by zone_lifted_raw 1/6予定 vs 1/7予定)
+    # 16a: 2 MOE-only cases with same (muni, date, species) -> trailing ':1' is NOT used; neither gets note; warning with rewrite prompt every run
     w_a = tmp / "t16a"
     w_a.mkdir()
     (w_a / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
-        json.dumps(manual_doc, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(attr_manual, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     pref_empty = w_a / "pref_empty.html"
     pref_empty.write_text(make_pref_html("令和8年12月10日", ""), encoding="utf-8")
     dummy_pdf = w_a / "dummy.pdf"
     dummy_pdf.write_bytes(b"%PDF-1.4")
 
-    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_a, row_b])):
-        r1 = iwate_monitor.run_monitor(
-            work_dir=w_a, pref_html_path=pref_empty, moe_pdf_path=dummy_pdf, moe_as_of_override="12月11日現在"
+    for rows_seq in ([row_a, row_b], [row_b, row_a]):
+        with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows(rows_seq)):
+            r = iwate_monitor.run_monitor(
+                work_dir=w_a, pref_html_path=pref_empty, moe_pdf_path=dummy_pdf, moe_as_of_override="12月11日現在"
+            )
+        assert len(r["cases"]) == 2
+        keys = [c["key"] for c in r["cases"]]
+        assert len(keys) == len(set(keys)), f"16a: Duplicate display keys: {keys}"
+        assert all(c["manual"] is None for c in r["cases"]), f"16a: Multi-match attribute key was applied: {r['cases']}"
+        assert any("要確認" in msg and "moe:" in msg and "pref:" in msg for msg in r["meta"]["warnings"]), (
+            f"16a: Missing rewrite-prompt warning: {r['meta']['warnings']}"
         )
-    by_lift1 = {c["zone_lifted_raw"]: c for c in r1["cases"]}
-    assert by_lift1["1/6予定"]["key"] == "case:03201:2026-12-09:オオハクチョウ:1"
-    assert by_lift1["1/6予定"]["manual"] is not None and by_lift1["1/6予定"]["manual"]["note"] == "A専用"
-    assert by_lift1["1/7予定"]["manual"] is None
 
-    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_b, row_a])):
-        r2 = iwate_monitor.run_monitor(
-            work_dir=w_a, pref_html_path=pref_empty, moe_pdf_path=dummy_pdf, moe_as_of_override="12月11日現在"
-        )
-    by_lift2 = {c["zone_lifted_raw"]: c for c in r2["cases"]}
-    assert by_lift2["1/6予定"]["key"] == "case:03201:2026-12-09:オオハクチョウ:1"
-    assert by_lift2["1/6予定"]["manual"] is not None and by_lift2["1/6予定"]["manual"]["note"] == "A専用"
-    assert by_lift2["1/7予定"]["key"] == "case:03201:2026-12-09:オオハクチョウ:2"
-    assert by_lift2["1/7予定"]["manual"] is None
-    assert r2["meta"]["warnings"] == []
-
-    # 16b: Direct reorder B -> A AND promote B to moe:61 / pref #2 (1/7予定 kept)
+    # 16b: Single MOE-only case -> attribute key applies cleanly; 0-match key emits warning
     w_b = tmp / "t16b"
     w_b.mkdir()
     (w_b / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
-        json.dumps(manual_doc, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(
+            {
+                "cases": {
+                    "case:03201:2026-12-09:オオハクチョウ": {
+                        "note": "単独一致注記",
+                        "links": [],
+                        "verified_at": "2026-12-11",
+                    },
+                    "case:03202:2026-12-09:マガモ": {
+                        "note": "0件一致注記",
+                        "links": [],
+                        "verified_at": "2026-12-11",
+                    },
+                }
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
     )
     pref_empty_b = w_b / "pref_empty.html"
     pref_empty_b.write_text(make_pref_html("令和8年12月10日", ""), encoding="utf-8")
     dummy_pdf_b = w_b / "dummy.pdf"
     dummy_pdf_b.write_bytes(b"%PDF-1.4")
 
-    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_a, row_b])):
-        iwate_monitor.run_monitor(
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_a])):
+        rb = iwate_monitor.run_monitor(
             work_dir=w_b, pref_html_path=pref_empty_b, moe_pdf_path=dummy_pdf_b, moe_as_of_override="12月11日現在"
         )
-    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_b_promoted, row_a])):
-        rb2 = iwate_monitor.run_monitor(
-            work_dir=w_b, pref_html_path=pref_empty_b, moe_pdf_path=dummy_pdf_b, moe_as_of_override="12月14日現在"
-        )
-    by_lift_b2 = {c["zone_lifted_raw"]: c for c in rb2["cases"]}
-    assert by_lift_b2["1/7予定"]["key"] == "moe:61"
-    assert "case:03201:2026-12-09:オオハクチョウ:1" not in by_lift_b2["1/7予定"]["key_aliases"]
-    assert by_lift_b2["1/7予定"]["manual"] is None
-    assert by_lift_b2["1/6予定"]["key"] == "case:03201:2026-12-09:オオハクチョウ:1"
-    assert by_lift_b2["1/6予定"]["manual"] is not None and by_lift_b2["1/6予定"]["manual"]["note"] == "A専用"
-    assert rb2["meta"]["warnings"] == []
+    assert len(rb["cases"]) == 1
+    assert rb["cases"][0]["key"] == "case:03201:2026-12-09:オオハクチョウ"
+    assert rb["cases"][0]["manual"] is not None and rb["cases"][0]["manual"]["note"] == "単独一致注記"
+    assert any("要確認" in msg and "case:03202:2026-12-09:マガモ" in msg and "moe:" in msg for msg in rb["meta"]["warnings"])
 
-    # 16c: Completely identical public fields -> reorder + promote one -> NO auto-transfer + '要確認' warning
+    # 16c: Official key 'moe:61' applies ONLY to the promoted case even when another same-triple MOE row exists
     w_c = tmp / "t16c"
     w_c.mkdir()
     (w_c / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
-        json.dumps(manual_doc, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(
+            {
+                "cases": {
+                    "moe:61": {
+                        "note": "国内61例目専用",
+                        "links": [],
+                        "verified_at": "2026-12-14",
+                    }
+                }
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
     )
     pref_empty_c = w_c / "pref_empty.html"
     pref_empty_c.write_text(make_pref_html("令和8年12月10日", ""), encoding="utf-8")
     dummy_pdf_c = w_c / "dummy.pdf"
     dummy_pdf_c.write_bytes(b"%PDF-1.4")
-    row_ident_promoted = ["61例⽬", "12/9", "岩⼿県", "2例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定"]
 
-    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_a, list(row_a)])):
-        rc1 = iwate_monitor.run_monitor(
-            work_dir=w_c, pref_html_path=pref_empty_c, moe_pdf_path=dummy_pdf_c, moe_as_of_override="12月11日現在"
-        )
-    assert any(c["manual"] is not None for c in rc1["cases"])
-
-    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_ident_promoted, list(row_a)])):
-        rc2 = iwate_monitor.run_monitor(
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_b_promoted, row_a])):
+        rc = iwate_monitor.run_monitor(
             work_dir=w_c, pref_html_path=pref_empty_c, moe_pdf_path=dummy_pdf_c, moe_as_of_override="12月14日現在"
         )
-    assert len(rc2["cases"]) == 2
-    assert all(c["manual"] is None for c in rc2["cases"]), f"16c: Note leaked on ambiguous cases: {rc2['cases']}"
-    assert all(
-        "case:03201:2026-12-09:オオハクチョウ:1" not in c["key_aliases"] and c["key"] != "case:03201:2026-12-09:オオハクチョウ:1"
-        for c in rc2["cases"]
-    ), f"16c: Ambiguous ':1' key was stolen: {[(c['key'], c['key_aliases']) for c in rc2['cases']]}"
-    assert any("要確認" in msg for msg in rc2["meta"]["warnings"]), f"16c: Missing warning: {rc2['meta']['warnings']}"
-    print("[PASS] (16) REVIEW3 D: MOE-only reorder/promotion preserved identity by extra fields and held ambiguous transfer with warning")
+    by_key = {c["key"]: c for c in rc["cases"]}
+    assert by_key["moe:61"]["manual"] is not None and by_key["moe:61"]["manual"]["note"] == "国内61例目専用"
+    assert by_key["case:03201:2026-12-09:オオハクチョウ"]["manual"] is None
+    assert rc["meta"]["warnings"] == []
+    print("[PASS] (16) Stateless manual override evaluation verified on MOE-only cases (1-match, 0-match, multi-match, official key)")
 
 
-def test_17_no_key_alias_reuse_after_promotion(tmp: Path) -> None:
-    """(17) REVIEW3 E: Promoted case's key_alias ':1' must NEVER be reused for a new same-attribute case."""
+def test_17_unique_keys_and_official_key_isolation(tmp: Path) -> None:
+    """(17) No key_aliases; official 'pref:1' key stays on No.1 after promotion & new same-attribute No.2 addition."""
     w = tmp / "t17"
     w.mkdir()
     manual_path = w / iwate_monitor.MANUAL_OVERRIDES_NAME
@@ -1248,7 +1292,7 @@ def test_17_no_key_alias_reuse_after_promotion(tmp: Path) -> None:
         json.dumps(
             {
                 "cases": {
-                    "case:03201:2026-12-09:オオハクチョウ:1": {
+                    "pref:1": {
                         "note": "A専用",
                         "links": [{"label": "A資料", "url": "https://www.pref.iwate.jp/a.pdf"}],
                         "verified_at": "2026-12-11",
@@ -1264,7 +1308,7 @@ def test_17_no_key_alias_reuse_after_promotion(tmp: Path) -> None:
     dummy_pdf = w / "dummy.pdf"
     dummy_pdf.write_bytes(b"%PDF-1.4")
 
-    # Stage 1: Pref No.1 + MOE pending -> :1 with "A専用"
+    # Stage 1: Pref No.1 + MOE pending -> key 'pref:1' with "A専用"
     pref1 = w / "pref1.html"
     pref1.write_text(
         make_pref_html(
@@ -1278,10 +1322,11 @@ def test_17_no_key_alias_reuse_after_promotion(tmp: Path) -> None:
         r1 = iwate_monitor.run_monitor(
             work_dir=w, pref_html_path=pref1, moe_pdf_path=dummy_pdf, moe_as_of_override="12月11日現在"
         )
-    assert r1["cases"][0]["key"] == "case:03201:2026-12-09:オオハクチョウ:1"
+    assert r1["cases"][0]["key"] == "pref:1"
+    assert "key_aliases" not in r1["cases"][0]
     assert r1["cases"][0]["manual"]["note"] == "A専用"
 
-    # Stage 2: Promoted to moe:60 / pref #1 -> keeps :1 in key_aliases & keeps "A専用"
+    # Stage 2: Promoted to moe:60 / pref #1 -> keeps "A専用" via pref:1
     pref2 = w / "pref2.html"
     pref2.write_text(
         make_pref_html(
@@ -1296,10 +1341,9 @@ def test_17_no_key_alias_reuse_after_promotion(tmp: Path) -> None:
             work_dir=w, pref_html_path=pref2, moe_pdf_path=dummy_pdf, moe_as_of_override="12月14日現在"
         )
     assert r2["cases"][0]["key"] == "moe:60"
-    assert "case:03201:2026-12-09:オオハクチョウ:1" in r2["cases"][0]["key_aliases"]
     assert r2["cases"][0]["manual"]["note"] == "A専用"
 
-    # Stage 3: Add new same-attribute Pref No.2 + MOE pending (normal order & reversed order)
+    # Stage 3: Add new same-attribute Pref No.2 + MOE pending (normal & reversed order)
     p_row1 = pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定")
     p_row2 = pref_row_html("2", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", "")
     moe_pending_2 = ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "死亡野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定"]
@@ -1317,25 +1361,20 @@ def test_17_no_key_alias_reuse_after_promotion(tmp: Path) -> None:
         assert len(r3["cases"]) == 2
         by_pno = {c["pref_no"]: c for c in r3["cases"]}
         assert by_pno["1"]["key"] == "moe:60"
-        assert "case:03201:2026-12-09:オオハクチョウ:1" in by_pno["1"]["key_aliases"]
         assert by_pno["1"]["manual"] is not None and by_pno["1"]["manual"]["note"] == "A専用"
-        assert by_pno["2"]["key"] == "case:03201:2026-12-09:オオハクチョウ:2", (
-            f"17-{stage_lbl}: Reused ':1' key for new Pref No.2: {by_pno['2']['key']}"
-        )
-        assert by_pno["2"]["manual"] is None, f"17-{stage_lbl}: Duplicate manual override on Pref No.2!"
-        # Global key & alias exclusivity check
-        all_owned: list[str] = []
-        for c in r3["cases"]:
-            all_owned.append(c["key"])
-            all_owned.extend(c["key_aliases"])
-        assert len(all_owned) == len(set(all_owned)), f"17-{stage_lbl}: Duplicate key/alias ownership: {all_owned}"
+        assert by_pno["2"]["key"] == "pref:2"
+        assert by_pno["2"]["manual"] is None
+        assert r3["meta"]["warnings"] == []
+        keys = [c["key"] for c in r3["cases"]]
+        assert len(keys) == len(set(keys))
+        assert all("key_aliases" not in c for c in r3["cases"])
 
     assert manual_path.read_bytes() == orig_bytes
-    print("[PASS] (17) REVIEW3 E: Historical key_aliases never reused for new cases (no duplicate manual notes)")
+    print("[PASS] (17) Official 'pref:1' key stayed isolated without key_aliases and all display keys remained strictly unique")
 
 
 def test_18_legacy_three_part_manual_key(tmp: Path) -> None:
-    """(18) REVIEW3 F: Legacy 3-part key applies when unique (18a) and warns without applying when ambiguous (18b)."""
+    """(18) Legacy 3-part key applies on unique 1-match (18a) and warns on multi-match (18b) & 0-match (18c) every run."""
     legacy_manual = {
         "cases": {
             "03201:2026-12-09:オオハクチョウ": {
@@ -1365,7 +1404,7 @@ def test_18_legacy_three_part_manual_key(tmp: Path) -> None:
     assert r_a["meta"]["warnings"] == []
     assert manual_a.read_bytes() == orig_a
 
-    # 18b: 2 cases with same (03201, 2026-12-09, オオハクチョウ) -> NOT applied to either + '要確認' warning
+    # 18b: 2 cases with same (03201, 2026-12-09, オオハクチョウ) -> NOT applied + '要確認' with rewrite prompt on EVERY run
     w_b = tmp / "t18b"
     w_b.mkdir()
     manual_b = w_b / iwate_monitor.MANUAL_OVERRIDES_NAME
@@ -1388,15 +1427,379 @@ def test_18_legacy_three_part_manual_key(tmp: Path) -> None:
             ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "死亡野⿃", "オオハクチョウ", "ー", "2", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定"],
         ]
     )
-    with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf):
+    for _ in range(2):
+        with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf):
+            r_b = iwate_monitor.run_monitor(
+                work_dir=w_b, pref_html_path=pref_b, moe_pdf_path=dummy_pdf, moe_as_of_override="12月11日現在"
+            )
+        assert len(r_b["cases"]) == 2
+        assert all(c["manual"] is None for c in r_b["cases"]), f"18b: Legacy key applied ambiguously: {r_b['cases']}"
+        assert any("要確認" in msg and "moe:" in msg and "pref:" in msg for msg in r_b["meta"]["warnings"]), (
+            f"18b: Missing warning: {r_b['meta']['warnings']}"
+        )
+    assert manual_b.read_bytes() == orig_b
+
+    # 18c: 0 matching cases -> NOT applied + '要確認' warning
+    w_c = tmp / "t18c"
+    w_c.mkdir()
+    (w_c / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
+        json.dumps(
+            {"cases": {"03209:2026-12-09:マガモ": {"note": "該当なし", "links": [], "verified_at": "2026-12-11"}}},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    r_c = iwate_monitor.run_monitor(
+        work_dir=w_c,
+        pref_html_path=PRIMARY_PREF_HTML,
+        moe_pdf_path=PRIMARY_MOE_PDF,
+        moe_as_of_override="12月11日現在",
+    )
+    assert r_c["cases"][0]["manual"] is None
+    assert any("要確認" in msg and "03209:2026-12-09:マガモ" in msg and "moe:" in msg for msg in r_c["meta"]["warnings"])
+    print("[PASS] (18) Legacy 3-part key verified statelessly (1-match applied, multi-match & 0-match warned every run)")
+
+
+def test_19_review4_g_held_merge_resolution(tmp: Path) -> None:
+    """(19) REVIEW4 G: 4 held cases (2 pref + 2 moe) resolving to 2 confirmed 'both' cases succeeds; real MOE drop fails."""
+    w = tmp / "t19_ok"
+    w.mkdir()
+    pref_p = w / "pref.html"
+    pref_p.write_text(
+        make_pref_html(
+            "令和8年12月10日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", "")
+            + pref_row_html("2", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", ""),
+        ),
+        encoding="utf-8",
+    )
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    row_weak = ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定"]
+    row_dead = ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "死亡野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定"]
+
+    # Stage 1: Ambiguous unnumbered -> 4 cases (2 pref + 2 moe) + warning
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_weak, row_dead])):
+        r1 = iwate_monitor.run_monitor(
+            work_dir=w, pref_html_path=pref_p, moe_pdf_path=dummy_pdf, moe_as_of_override="12月11日現在"
+        )
+    assert len(r1["cases"]) == 4
+    assert sorted(c["source_presence"] for c in r1["cases"]) == ["moe", "moe", "pref", "pref"]
+    assert any("要確認" in msg for msg in r1["meta"]["warnings"])
+
+    # Stage 2: MOE rows get domestic #60/pref #1 and domestic #61/pref #2 -> resolves cleanly to 2 'both' cases
+    row_60 = ["60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定"]
+    row_61 = ["61例⽬", "12/9", "岩⼿県", "2例⽬", "盛岡市", "死亡野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定"]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_60, row_61])):
+        r2 = iwate_monitor.run_monitor(
+            work_dir=w, pref_html_path=pref_p, moe_pdf_path=dummy_pdf, moe_as_of_override="12月14日現在"
+        )
+    assert len(r2["cases"]) == 2, f"G: Expected 2 merged cases, got {len(r2['cases'])}"
+    assert [c["source_presence"] for c in r2["cases"]] == ["both", "both"]
+    assert [c["key"] for c in r2["cases"]] == ["moe:60", "moe:61"]
+    assert r2["meta"]["warnings"] == []
+
+    # Control: if 1 MOE row actually vanishes from Stage 1 (4 -> 1 MOE row), CLI must exit non-zero & keep bytes identical
+    w_drop = tmp / "t19_drop"
+    w_drop.mkdir()
+    pref_p_d = w_drop / "pref.html"
+    pref_p_d.write_text(pref_p.read_text(encoding="utf-8"), encoding="utf-8")
+    dummy_pdf_d = w_drop / "dummy.pdf"
+    dummy_pdf_d.write_bytes(b"%PDF-1.4")
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_weak, row_dead])):
+        iwate_monitor.run_monitor(
+            work_dir=w_drop, pref_html_path=pref_p_d, moe_pdf_path=dummy_pdf_d, moe_as_of_override="12月11日現在"
+        )
+    before_drop = snapshot_bytes(w_drop)
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_60])):
+        rc = iwate_monitor.main(
+            ["--work-dir", str(w_drop), "--pref-html", str(pref_p_d), "--moe-pdf", str(dummy_pdf_d)]
+        )
+    assert rc != 0, "G control: Expected non-zero exit when an MOE row actually vanished"
+    assert snapshot_bytes(w_drop) == before_drop
+    print("[PASS] (19) REVIEW4 G: 4 held cases resolved to 2 confirmed 'both' cases cleanly, while real MOE row loss still fails safe")
+
+
+def test_20_review4_h_stateless_warning_persistence(tmp: Path) -> None:
+    """(20) REVIEW4 H: Unapplied manual note keeps '要確認' on every re-run and never misapplies to new cases."""
+    w = tmp / "t20"
+    w.mkdir()
+    manual_path = w / iwate_monitor.MANUAL_OVERRIDES_NAME
+    manual_path.write_text(
+        json.dumps(
+            {
+                "cases": {
+                    "case:03201:2026-12-09:オオハクチョウ:1": {
+                        "note": "A専用",
+                        "links": [{"label": "A資料", "url": "https://www.pref.iwate.jp/a.pdf"}],
+                        "verified_at": "2026-12-11",
+                    }
+                }
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    orig_bytes = manual_path.read_bytes()
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月10日", ""), encoding="utf-8")
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    row_a = ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定"]
+    row_61 = ["61例⽬", "12/9", "岩⼿県", "2例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定"]
+    row_dead_new = ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "死亡野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/8予定"]
+
+    # Step 1: 2 identical MOE-only cases -> unapplied + '要確認'
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_a, list(row_a)])):
+        r1 = iwate_monitor.run_monitor(
+            work_dir=w, pref_html_path=pref_empty, moe_pdf_path=dummy_pdf, moe_as_of_override="12月11日現在"
+        )
+    assert len(r1["cases"]) == 2
+    assert all(c["manual"] is None for c in r1["cases"])
+    assert any("要確認" in msg and "moe:" in msg and "pref:" in msg for msg in r1["meta"]["warnings"])
+
+    # Step 2: One promoted to moe:61 -> still 2 same-triple cases -> unapplied + '要確認'
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_61, list(row_a)])):
+        r2 = iwate_monitor.run_monitor(
+            work_dir=w, pref_html_path=pref_empty, moe_pdf_path=dummy_pdf, moe_as_of_override="12月14日現在"
+        )
+    assert len(r2["cases"]) == 2
+    assert all(c["manual"] is None for c in r2["cases"])
+    assert any("要確認" in msg for msg in r2["meta"]["warnings"])
+
+    # Step 3: Unchanged re-run -> '要確認' MUST NOT disappear
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_61, list(row_a)])):
+        r3 = iwate_monitor.run_monitor(
+            work_dir=w, pref_html_path=pref_empty, moe_pdf_path=dummy_pdf, moe_as_of_override="12月14日現在"
+        )
+    assert len(r3["cases"]) == 2
+    assert all(c["manual"] is None for c in r3["cases"])
+    assert any("要確認" in msg for msg in r3["meta"]["warnings"]), "H: Warning vanished on unchanged re-run!"
+
+    # Step 4: Add a 3rd same-triple dead bird -> still NOT misapplied + '要確認' persists
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_61, list(row_a), row_dead_new])):
+        r4 = iwate_monitor.run_monitor(
+            work_dir=w, pref_html_path=pref_empty, moe_pdf_path=dummy_pdf, moe_as_of_override="12月15日現在"
+        )
+    assert len(r4["cases"]) == 3
+    assert all(c["manual"] is None for c in r4["cases"]), f"H: Note misapplied on 3rd case addition: {r4['cases']}"
+    assert any("要確認" in msg for msg in r4["meta"]["warnings"])
+    assert len({c["key"] for c in r4["cases"]}) == 3
+    assert manual_path.read_bytes() == orig_bytes
+    print("[PASS] (20) REVIEW4 H: Unapplied manual note kept '要確認' across re-runs and never misapplied to new cases")
+
+
+def test_21_review4_i_muni_correction_and_new_case(tmp: Path) -> None:
+    """(21) REVIEW4 I: Official key stays on corrected A (Takizawa); attribute key evaluates statelessly on current cases."""
+    # 21a: Official key 'pref:1' stays on A (corrected Morioka -> Takizawa & promoted to moe:60), never shifts to B (Morioka No.2)
+    w_a = tmp / "t21a"
+    w_a.mkdir()
+    (w_a / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
+        json.dumps(
+            {"cases": {"pref:1": {"note": "A専用(pref:1)", "links": [], "verified_at": "2026-12-11"}}},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    dummy_pdf = w_a / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    pref1 = w_a / "pref1.html"
+    pref1.write_text(
+        make_pref_html(
+            "令和8年12月10日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", ""),
+        ),
+        encoding="utf-8",
+    )
+    moe1 = ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定"]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe1])):
+        r1 = iwate_monitor.run_monitor(
+            work_dir=w_a, pref_html_path=pref1, moe_pdf_path=dummy_pdf, moe_as_of_override="12月11日現在"
+        )
+    assert r1["cases"][0]["manual"]["note"] == "A専用(pref:1)"
+
+    pref2 = w_a / "pref2.html"
+    pref2.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("1", "12月9日", "滝沢市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定")
+            + pref_row_html("2", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", ""),
+        ),
+        encoding="utf-8",
+    )
+    moe_a_corr = ["60例⽬", "12/9", "岩⼿県", "1例⽬", "滝沢市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定"]
+    moe_b_new = ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定"]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_a_corr, moe_b_new])):
+        r2 = iwate_monitor.run_monitor(
+            work_dir=w_a, pref_html_path=pref2, moe_pdf_path=dummy_pdf, moe_as_of_override="12月14日現在"
+        )
+    by_pno = {c["pref_no"]: c for c in r2["cases"]}
+    assert by_pno["1"]["municipality"] == "滝沢市"
+    assert by_pno["1"]["key"] == "moe:60"
+    assert by_pno["1"]["manual"] is not None and by_pno["1"]["manual"]["note"] == "A専用(pref:1)"
+    assert by_pno["2"]["municipality"] == "盛岡市"
+    assert by_pno["2"]["key"] == "pref:2"
+    assert by_pno["2"]["manual"] is None
+    assert r2["meta"]["warnings"] == []
+
+    # 21b: Attribute key '03201:2026-12-09:オオハクチョウ' behaves strictly statelessly:
+    #      0 matches (only Takizawa A) -> unapplied + warning;
+    #      1 match (B in Morioka) -> applied to B;
+    #      2 matches (B + C in Morioka) -> unapplied + warning.
+    w_b = tmp / "t21b"
+    w_b.mkdir()
+    (w_b / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
+        json.dumps(
+            {"cases": {"03201:2026-12-09:オオハクチョウ": {"note": "盛岡属性注記", "links": [], "verified_at": "2026-12-11"}}},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    dummy_pdf_b = w_b / "dummy.pdf"
+    dummy_pdf_b.write_bytes(b"%PDF-1.4")
+
+    # 0 matches: only Takizawa A
+    pref_t = w_b / "pref_t.html"
+    pref_t.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("1", "12月9日", "滝沢市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定"),
+        ),
+        encoding="utf-8",
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_a_corr])):
+        rb0 = iwate_monitor.run_monitor(
+            work_dir=w_b, pref_html_path=pref_t, moe_pdf_path=dummy_pdf_b, moe_as_of_override="12月14日現在"
+        )
+    assert rb0["cases"][0]["manual"] is None
+    assert any("要確認" in msg and "03201:2026-12-09:オオハクチョウ" in msg for msg in rb0["meta"]["warnings"])
+
+    # 1 match: Takizawa A + Morioka B
+    pref_tb = w_b / "pref_tb.html"
+    pref_tb.write_text(pref2.read_text(encoding="utf-8"), encoding="utf-8")
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_a_corr, moe_b_new])):
+        rb1 = iwate_monitor.run_monitor(
+            work_dir=w_b, pref_html_path=pref_tb, moe_pdf_path=dummy_pdf_b, moe_as_of_override="12月14日現在"
+        )
+    by_muni1 = {c["municipality"]: c for c in rb1["cases"]}
+    assert by_muni1["盛岡市"]["manual"] is not None and by_muni1["盛岡市"]["manual"]["note"] == "盛岡属性注記"
+    assert by_muni1["滝沢市"]["manual"] is None
+    assert rb1["meta"]["warnings"] == []
+
+    # 2 matches: Takizawa A + Morioka B + Morioka C -> unapplied + warning
+    pref_tbc = w_b / "pref_tbc.html"
+    pref_tbc.write_text(
+        make_pref_html(
+            "令和8年12月15日",
+            pref_row_html("1", "12月9日", "滝沢市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定")
+            + pref_row_html("2", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", "")
+            + pref_row_html("3", "12月9日", "盛岡市", "オオハクチョウ", "2", "陽性", "", "", "12月10日", ""),
+        ),
+        encoding="utf-8",
+    )
+    moe_c_new = ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "死亡野⿃", "オオハクチョウ", "ー", "2", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定"]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_a_corr, moe_b_new, moe_c_new])):
+        rb2 = iwate_monitor.run_monitor(
+            work_dir=w_b, pref_html_path=pref_tbc, moe_pdf_path=dummy_pdf_b, moe_as_of_override="12月15日現在"
+        )
+    assert all(c["manual"] is None for c in rb2["cases"])
+    assert any("要確認" in msg and "03201:2026-12-09:オオハクチョウ" in msg for msg in rb2["meta"]["warnings"])
+    print("[PASS] (21) REVIEW4 I: Official key stayed on corrected A; attribute key followed stateless 0/1/multi-match rules")
+
+
+def test_22_review4_j_blank_field_not_excluded(tmp: Path) -> None:
+    """(22) REVIEW4 J: Pref row with blank zone_designated is NOT excluded from candidates; merge held with '要確認'."""
+    for label, pref_rows_html in [
+        (
+            "fwd",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", "")
+            + pref_row_html("2", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "", ""),
+        ),
+        (
+            "rev",
+            pref_row_html("2", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "", "")
+            + pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", ""),
+        ),
+    ]:
+        w = tmp / f"t22_{label}"
+        w.mkdir()
+        pref_p = w / "pref.html"
+        pref_p.write_text(make_pref_html("令和8年12月10日", pref_rows_html), encoding="utf-8")
+        dummy_pdf = w / "dummy.pdf"
+        dummy_pdf.write_bytes(b"%PDF-1.4")
+        mock_pdf = make_mock_pdf_from_rows(
+            [
+                ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定"],
+            ]
+        )
+        with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf):
+            res = iwate_monitor.run_monitor(
+                work_dir=w, pref_html_path=pref_p, moe_pdf_path=dummy_pdf, moe_as_of_override="12月11日現在"
+            )
+        assert len(res["cases"]) == 3, f"J-{label}: Expected 3 separate cases (2 pref + 1 moe), got {len(res['cases'])}"
+        assert sorted(c["source_presence"] for c in res["cases"]) == ["moe", "pref", "pref"]
+        assert any("要確認" in msg for msg in res["meta"]["warnings"]), (
+            f"J-{label}: Missing '要確認' warning: {res['meta']['warnings']}"
+        )
+    print("[PASS] (22) REVIEW4 J: Blank zone_designated candidate kept in contention and merge held with '要確認' warning")
+
+
+def test_23_review4_k_duplicate_moe_domestic_no(tmp: Path) -> None:
+    """(23) REVIEW4 K: Duplicate MOE domestic case no produces unique keys, warns even with empty manual_overrides, and blocks moe:N override."""
+    row_dup_1 = ["61例⽬", "12/9", "岩⼿県", "2例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定"]
+    row_dup_2 = ["61例⽬", "12/9", "岩⼿県", "3例⽬", "盛岡市", "死亡野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定"]
+
+    # 23a: Empty manual_overrides -> succeeds, emits duplicate domestic no warning, unique keys ('moe:61', 'moe:61#dup2')
+    w_a = tmp / "t23a"
+    w_a.mkdir()
+    pref_empty = w_a / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月14日", ""), encoding="utf-8")
+    dummy_pdf = w_a / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_dup_1, row_dup_2])):
+        r_a = iwate_monitor.run_monitor(
+            work_dir=w_a, pref_html_path=pref_empty, moe_pdf_path=dummy_pdf, moe_as_of_override="12月14日現在"
+        )
+    assert len(r_a["cases"]) == 2
+    keys_a = [c["key"] for c in r_a["cases"]]
+    assert keys_a == ["moe:61", "moe:61#dup2"], f"K-a: Unexpected keys {keys_a}"
+    assert any("要確認" in msg and "国内61例目" in msg and "moe:61" in msg for msg in r_a["meta"]["warnings"]), (
+        f"K-a: Missing duplicate domestic no warning: {r_a['meta']['warnings']}"
+    )
+
+    # 23b: manual_overrides has 'moe:61' -> NOT applied to either record + both duplicate & multi-match warnings emitted
+    w_b = tmp / "t23b"
+    w_b.mkdir()
+    (w_b / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
+        json.dumps(
+            {"cases": {"moe:61": {"note": "国内61例目注記", "links": [], "verified_at": "2026-12-14"}}},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    pref_empty_b = w_b / "pref_empty.html"
+    pref_empty_b.write_text(make_pref_html("令和8年12月14日", ""), encoding="utf-8")
+    dummy_pdf_b = w_b / "dummy.pdf"
+    dummy_pdf_b.write_bytes(b"%PDF-1.4")
+
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_dup_1, row_dup_2])):
         r_b = iwate_monitor.run_monitor(
-            work_dir=w_b, pref_html_path=pref_b, moe_pdf_path=dummy_pdf, moe_as_of_override="12月11日現在"
+            work_dir=w_b, pref_html_path=pref_empty_b, moe_pdf_path=dummy_pdf_b, moe_as_of_override="12月14日現在"
         )
     assert len(r_b["cases"]) == 2
-    assert all(c["manual"] is None for c in r_b["cases"]), f"18b: Legacy key applied ambiguously: {r_b['cases']}"
-    assert any("要確認" in msg for msg in r_b["meta"]["warnings"]), f"18b: Missing warning: {r_b['meta']['warnings']}"
-    assert manual_b.read_bytes() == orig_b
-    print("[PASS] (18) REVIEW3 F: Legacy 3-part key applied on unique match and warned without applying on multi-match")
+    assert [c["key"] for c in r_b["cases"]] == ["moe:61", "moe:61#dup2"]
+    assert all(c["manual"] is None for c in r_b["cases"]), f"K-b: moe:61 override applied to duplicate case: {r_b['cases']}"
+    assert any("要確認" in msg and "国内61例目" in msg for msg in r_b["meta"]["warnings"])
+    assert any("要確認" in msg and "手動注記キー moe:61" in msg for msg in r_b["meta"]["warnings"])
+    print("[PASS] (23) REVIEW4 K: Duplicate MOE domestic case no produced unique keys, warned without manual config, and held moe:61 override")
 
 
 def main() -> int:
@@ -1417,10 +1820,15 @@ def main() -> int:
         test_13_municipality_summary_scope(tmp)
         test_14_reordered_promotion_manual_override_isolation(tmp)
         test_15_ambiguous_unnumbered_reconciliation(tmp)
-        test_16_moe_only_reorder_and_promotion(tmp)
-        test_17_no_key_alias_reuse_after_promotion(tmp)
+        test_16_stateless_manual_override_moe_only(tmp)
+        test_17_unique_keys_and_official_key_isolation(tmp)
         test_18_legacy_three_part_manual_key(tmp)
-        print("=== ALL 18 BACKEND VERIFICATION SCENARIOS PASSED ===")
+        test_19_review4_g_held_merge_resolution(tmp)
+        test_20_review4_h_stateless_warning_persistence(tmp)
+        test_21_review4_i_muni_correction_and_new_case(tmp)
+        test_22_review4_j_blank_field_not_excluded(tmp)
+        test_23_review4_k_duplicate_moe_domestic_no(tmp)
+        print("=== ALL 23 BACKEND VERIFICATION SCENARIOS PASSED ===")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

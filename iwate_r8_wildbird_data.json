@@ -21,13 +21,12 @@
       "listed_municipalities": 1
     },
     "warnings": [],
-    "updated_at": "2026-12-12T12:03:27+09:00",
-    "checked_at": "2026-12-12T12:06:53+09:00"
+    "updated_at": "2026-12-12T12:24:39+09:00",
+    "checked_at": "2026-12-12T12:24:42+09:00"
   },
   "cases": [
     {
-      "key": "case:03201:2026-12-09:オオハクチョウ:1",
-      "key_aliases": [],
+      "key": "pref:1",
       "status": "pending",
       "status_label": "検査中・疑い",
       "collection_date": "2026-12-09",
