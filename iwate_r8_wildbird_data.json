@@ -20,12 +20,13 @@
       "negative_only_municipalities": 0,
       "listed_municipalities": 1
     },
-    "updated_at": "2026-12-12T09:56:15+09:00",
-    "checked_at": "2026-12-12T10:01:31+09:00"
+    "updated_at": "2026-12-12T11:44:44+09:00",
+    "checked_at": "2026-12-12T11:44:47+09:00"
   },
   "cases": [
     {
       "key": "case:03201:2026-12-09:オオハクチョウ:1",
+      "key_aliases": [],
       "status": "pending",
       "status_label": "検査中・疑い",
       "collection_date": "2026-12-09",

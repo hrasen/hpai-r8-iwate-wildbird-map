@@ -25,7 +25,7 @@
 | `iwate_state.json` | 監視状態ファイル（`data_hash`、`updated_at`、`checked_at` 等） |
 | `index.html` | 生成された公開用単一HTML（データ・GeoJSON・Leaflet内蔵） |
 | `.github/workflows/update-iwate-wildbird-map.yml` | GitHub Actions による毎時25分（JST）自動更新＋GitHub Pages（`deploy-pages`）公開ワークフロー |
-| `tools/verify-iwate.py` | バックエンド全9シナリオ自動試験（隔離 `%TEMP%` 実行） |
+| `tools/verify-iwate.py` | バックエンド全14シナリオ自動試験（隔離 `%TEMP%` 実行） |
 | `tools/verify-map.js` | Playwright Chromium 6画面＋複数件候補ポップアップ検証 |
 | `tools/verify-webkit.mjs` | Playwright WebKit 5画面実タップ＋複数件候補ポップアップ検証 |
 
@@ -33,9 +33,9 @@
 
 自動取得した値とは別に、報道発表資料等で人が確認した注記や補足リンクを追記できます。`iwate_monitor.py` は `manual_overrides.json` を**読み取り専用**でマージし、自動更新で上書き・削除することはありません。
 
-照合キーは優先順に `moe:<国内例目>`、`pref:<県No>`、レコード `key`、属性ベースキー `case:<市町村コード>:<YYYY-MM-DD>:<種名>:<連番>`、昇格前の前回レコード `key`（および前回一致キー）、`<市町村コード>:<YYYY-MM-DD>:<種名>` です。
+照合キーは厳密にその事例自身に紐づくものだけに限定しており、優先順に `moe:<国内例目>`（確定時）、`pref:<県No>`（県No.あり時）、現在の安定キー（前回から維持された `case:...` キーまたは新規決定論キー）、1対1照合で特定された前回対応レコードの `key` および過去キー履歴（`key_aliases`）です。
 
-疑い事例の段階で `case:03201:2026-12-09:オオハクチョウ:1` のような属性ベースキーで注記を登録した場合でも、後日「国内○例目」として確定昇格した際（レコード `key` が `moe:<国内例目>` に変わった際）に自動で注記・補足リンクを引き継ぎます。
+前回データとの対応づけは入力表の並び順に依存せず、国内例目・県No.（県内例目）・陽性羽数・検体の種類等を用いた優先度付き1対1照合（番号不一致ペアは除外）で行います。そのため、同日・同市町村・同種に複数件があって環境省表の並び順変更や一部事例の先行確定が起きても、未確定事例の `case:...` キーはそのまま維持され、確定昇格時も `key_aliases` を通じて正しい事例にのみ注記・補足リンクが引き継がれます。
 
 ```json
 {
@@ -66,7 +66,7 @@
 ### 2. 自動試験の実行
 
 ```powershell
-# バックエンド全9シナリオ試験（隔離 %TEMP% 実行・本番ファイル非破壊）
+# バックエンド全14シナリオ試験（隔離 %TEMP% 実行・本番ファイル非破壊）
 .\.venv\Scripts\python.exe tools\verify-iwate.py
 
 # 実ブラウザ検証（Chromium 6画面 + 複数件フィクスチャ）
