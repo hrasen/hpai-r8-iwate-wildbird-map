@@ -156,6 +156,7 @@ function buildMissingStatusFixture() {
     missing_sources: ['pref'],
     missing_scope: 'all',
     removal_confirmed: '陰性のため県表から削除（2026-12-15 確認）',
+    removal_confirmed_by_source: { pref: '陰性のため県表から削除（2026-12-15 確認）', moe: '' },
     discrepancies: {},
   };
   const dataJs = 'const DATA = ' + JSON.stringify([missingAllCase, confirmedRemovedCase]).replace(/<\//g, '<\\/') + ';';
@@ -168,10 +169,120 @@ function buildMissingStatusFixture() {
   return tmpFile;
 }
 
+function buildReview9AbAcFixture() {
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  const jsonData = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+  const baseCase = jsonData.cases[0];
+  const abPartialConfirmed = {
+    ...baseCase,
+    key: 'moe:70',
+    status: 'confirmed',
+    status_label: '高病原性確定',
+    municipality: '盛岡市',
+    municipality_code: '03201',
+    species: 'オオハクチョウ',
+    moe_case_no: 70,
+    moe_case_no_raw: '70例目',
+    moe_pref_case_no: 1,
+    moe_pref_case_no_raw: '1例目',
+    pref_no: '1',
+    pref_listed: false,
+    pref_removed: true,
+    missing_from_source: true,
+    missing_sources: ['pref', 'moe'],
+    missing_scope: 'all',
+    removal_confirmed: '',
+    removal_confirmed_by_source: {
+      pref: '県表からの削除を確認（12/15）',
+      moe: '',
+    },
+    pref_last_seen_label: '令和8年12月14日更新',
+    moe_last_seen_label: '12月11日現在',
+    discrepancies: {},
+  };
+  const acPrefMissing = {
+    ...baseCase,
+    key: 'moe:71',
+    status: 'confirmed',
+    status_label: '高病原性確定',
+    municipality: '滝沢市',
+    municipality_code: '03216',
+    species: 'ハシブトガラス',
+    moe_case_no: 71,
+    moe_case_no_raw: '71例目',
+    moe_pref_case_no: 2,
+    moe_pref_case_no_raw: '2例目',
+    pref_no: '2',
+    pref_listed: false,
+    pref_removed: false,
+    missing_from_source: true,
+    missing_sources: ['pref'],
+    missing_scope: 'pref',
+    removal_confirmed: '',
+    removal_confirmed_by_source: { pref: '', moe: '' },
+    pref_last_seen_label: '令和8年12月14日更新',
+    moe_last_seen_label: '12月15日現在',
+    pref_raw: {
+      ...(baseCase.pref_raw || {}),
+      pref_no: '2',
+      rapid_test_result: '陽性',
+      gene_test_result: 'H5亜型陽性',
+      pathogenicity_result: '高病原性',
+    },
+    discrepancies: {},
+  };
+  const acMoeMissing = {
+    ...baseCase,
+    key: 'moe:72',
+    status: 'confirmed',
+    status_label: '高病原性確定',
+    municipality: '一関市',
+    municipality_code: '03209',
+    species: 'マガモ',
+    moe_case_no: 72,
+    moe_case_no_raw: '72例目',
+    moe_pref_case_no: 3,
+    moe_pref_case_no_raw: '3例目',
+    pref_no: '3',
+    pref_listed: true,
+    pref_removed: false,
+    missing_from_source: true,
+    missing_sources: ['moe'],
+    missing_scope: 'moe',
+    removal_confirmed: '',
+    removal_confirmed_by_source: { pref: '', moe: '' },
+    pref_last_seen_label: '令和8年12月15日更新',
+    moe_last_seen_label: '12月11日現在',
+    source_urls: {
+      pref: (baseCase.source_urls && baseCase.source_urls.pref) || 'https://www.pref.iwate.jp/kurashikankyou/shizen/yasei/1049896/1102666.html',
+      moe_index: (baseCase.source_urls && baseCase.source_urls.moe_index) || 'https://www.env.go.jp/nature/dobutsu/bird_flu/',
+      moe_pdf: 'https://www.env.go.jp/content/old_0001.pdf',
+    },
+    discrepancies: {},
+  };
+  const nextMeta = {
+    ...jsonData.meta,
+    moe_pdf_url: 'https://www.env.go.jp/content/new_0002.pdf',
+    moe_as_of_label: '12月15日現在',
+    warnings: [
+      '要確認: 前回まで環境省公表されていた事例（国内70例目・県内1例目 / 盛岡市 2026-12-09 オオハクチョウ）が今回の環境省資料に見当たりません。前回の環境省公表値を保持しています。',
+    ],
+  };
+  const dataJs = 'const DATA = ' + JSON.stringify([abPartialConfirmed, acPrefMissing, acMoeMissing]).replace(/<\//g, '<\\/') + ';';
+  const metaJs = 'const META = ' + JSON.stringify(nextMeta).replace(/<\//g, '<\\/') + ';';
+  const r9Html = html
+    .replace(/\/\* DATA_START \*\/[\s\S]*?\/\* DATA_END \*\//, `/* DATA_START */\n${dataJs}\n/* DATA_END */`)
+    .replace(/\/\* META_START \*\/[\s\S]*?\/\* META_END \*\//, `/* META_START */\n${metaJs}\n/* META_END */`);
+  const tmpFile = path.join(os.tmpdir(), `iwate-webkit-review9-abac-${Date.now()}.html`);
+  fs.writeFileSync(tmpFile, r9Html, 'utf8');
+  return tmpFile;
+}
+
 const browser = await webkit.launch();
 const multiFixture = buildMultiCaseFixture();
 const envWaterFixture = buildEnvWaterFixture();
 const missingFixture = buildMissingStatusFixture();
+const review9Fixture = buildReview9AbAcFixture();
 let pass = 0;
 let fail = 0;
 
@@ -437,11 +548,70 @@ try {
     }
     await ctx.close();
   }
+
+  // REVIEW9 AB & AC: Per-source removal_confirmed + preserved pref_raw / as_of / historical PDF URL on WebKit
+  {
+    const ctx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    const page = await ctx.newPage();
+    const problems = [];
+    page.on('pageerror', e => problems.push('pageerror: ' + e.message));
+    page.on('console', m => { if (m.type() === 'error') problems.push('console: ' + m.text()); });
+
+    await page.goto(pathToFileURL(review9Fixture).href, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.querySelectorAll('#map svg path.leaflet-interactive').length === 33);
+    await page.waitForTimeout(400);
+
+    const abLabel = '県表から削除済み（確認済み）／環境省の資料に見当たらない（要確認）';
+    const abRowTxt = await page.locator('#table tbody tr[data-key="moe:70"]').innerText();
+    if (!abRowTxt.includes(abLabel)) problems.push(`AB一覧に'${abLabel}'なし`);
+    const warnDisplay = await page.locator('#warnings-box').evaluate(el => getComputedStyle(el).display);
+    const warnTxt = await page.locator('#warnings-box').innerText();
+    if (warnDisplay === 'none' || !warnTxt.includes('要確認') || !warnTxt.includes('国内70例目')) {
+      problems.push(`AB要確認欄の表示不足: display=${warnDisplay}, text=${warnTxt}`);
+    }
+
+    await page.locator('#table tbody tr[data-key="moe:70"]').click();
+    await page.waitForTimeout(300);
+    const abPopTxt = await page.locator('#map .leaflet-popup .leaflet-popup-content-wrapper').innerText().catch(() => '');
+    const abDetTxt = await page.locator('#detail').innerText().catch(() => '');
+    for (const [area, txt] of [['ポップアップ', abPopTxt], ['詳細欄', abDetTxt]]) {
+      if (!txt.includes(abLabel)) problems.push(`AB${area}に'${abLabel}'なし`);
+      if (!txt.includes('県表からの削除を確認（12/15）')) problems.push(`AB${area}に県確認メモなし`);
+    }
+
+    await page.locator('#table tbody tr[data-key="moe:71"]').click();
+    await page.waitForTimeout(300);
+    const ac1DetTxt = await page.locator('#detail').innerText().catch(() => '');
+    if (!ac1DetTxt.includes('H5亜型陽性')) problems.push(`AC(県欠落)詳細にH5亜型陽性なし`);
+    if (!ac1DetTxt.includes('令和8年12月14日更新の県資料による')) problems.push(`AC(県欠落)詳細に県資料時点なし`);
+
+    await page.locator('#table tbody tr[data-key="moe:72"]').click();
+    await page.waitForTimeout(300);
+    const ac2DetTxt = await page.locator('#detail').innerText().catch(() => '');
+    if (!ac2DetTxt.includes('12月11日現在の環境省PDFによる')) problems.push(`AC(環境省欠落)詳細に環境省PDF時点なし`);
+    const pdfHrefs = await page.locator('#detail a[href$=".pdf"]').evaluateAll(els => els.map(a => a.getAttribute('href')));
+    if (!pdfHrefs.includes('https://www.env.go.jp/content/old_0001.pdf')) problems.push(`AC(環境省欠落)詳細に旧PDFリンクなし: ${JSON.stringify(pdfHrefs)}`);
+    if (pdfHrefs.includes('https://www.env.go.jp/content/new_0002.pdf')) problems.push(`AC(環境省欠落)詳細に最新PDFリンク混入: ${JSON.stringify(pdfHrefs)}`);
+
+    if (problems.length) {
+      fail++;
+      console.error(`FAIL [WebKit REVIEW9 AB/AC]: ${problems.join(' / ')}`);
+    } else {
+      pass++;
+      console.log('[PASS] WebKit REVIEW9 AB/AC: per-source removal_confirmed + warnings-box + preserved pref_raw/as_of/historical PDF link verified');
+    }
+    await ctx.close();
+  }
 } finally {
   await browser.close();
   try { fs.unlinkSync(multiFixture); } catch {}
   try { fs.unlinkSync(envWaterFixture.tmpFile); } catch {}
   try { fs.unlinkSync(missingFixture); } catch {}
+  try { fs.unlinkSync(review9Fixture); } catch {}
 }
 
 console.log(`[WebKit Summary] ${pass} PASS / ${fail} FAIL`);

@@ -394,7 +394,8 @@ def _match_manual_key_records(key: str, records: list[dict[str, Any]]) -> tuple[
             [
                 i
                 for i, rec in enumerate(records)
-                if rec["municipality_code"] == muni_code
+                if not (rec.get("missing_from_source") and rec.get("missing_scope") == "all")
+                and rec["municipality_code"] == muni_code
                 and rec["collection_date"] == col_date
                 and normalize_compact(rec["species"]) == sp_norm
             ],
@@ -751,7 +752,9 @@ def merge_sources(
     records: list[dict[str, Any]] = []
 
     pref_url = pref_data.get("source_url") or IWATE_PREF_URL
+    pref_updated_label = str(pref_data.get("updated_label") or "")
     moe_pdf_url = moe_data.get("source_pdf_url") or ""
+    moe_as_of_label = str(moe_data.get("as_of_label") or "")
 
     for idx, it in enumerate(pair_items):
         m_row = it["m_row"]
@@ -791,29 +794,43 @@ def merge_sources(
         status = classify_status(m_row, p_row)
         pref_listed = p_row is not None
         pref_removed = False
+        pref_raw_out = p_row
+        pref_last_seen_label = pref_updated_label if p_row is not None else ""
+        pref_url_out = pref_url
         moe_raw_out = m_row
+        moe_last_seen_label = moe_as_of_label if m_row is not None else ""
+        moe_pdf_url_out = moe_pdf_url
         missing_sources: list[str] = []
 
         if prev_match is not None:
             prev_pref_no = normalize_compact(prev_match.get("pref_no"))
             prev_moe_no = _parse_case_no_int(prev_match.get("moe_case_no"))
             prev_mpref_no = _parse_case_no_int(prev_match.get("moe_pref_case_no"))
+            prev_urls = prev_match.get("source_urls") or {}
 
-            # Principle 2(3)(a): Pref row disappeared while MOE numbered row remains
+            # Principle 2(3)(a) & AC: Pref row disappeared while MOE numbered row remains
             if p_row is None and prev_pref_no:
                 pref_no = str(prev_match["pref_no"])
                 missing_sources.append("pref")
+                if prev_match.get("pref_raw") is not None:
+                    pref_raw_out = copy.deepcopy(prev_match.get("pref_raw"))
+                pref_last_seen_label = str(prev_match.get("pref_last_seen_label") or "")
+                if prev_urls.get("pref"):
+                    pref_url_out = str(prev_urls["pref"])
 
-            # Principle 2(3)(b): MOE numbered row or MOE official number(s) disappeared
+            # Principle 2(3)(b) & AC: MOE numbered row or MOE official number(s) disappeared
             if prev_moe_no is not None or prev_mpref_no is not None:
                 if m_row is None:
-                    # Entire MOE row vanished while Pref row remains: preserve previous MOE values & numbers
+                    # Entire MOE row vanished while Pref row remains: preserve previous MOE values, numbers & PDF URL
                     missing_sources.append("moe")
                     moe_case_no = prev_moe_no
                     moe_case_no_raw = str(prev_match.get("moe_case_no_raw") or "")
                     moe_pref_case_no = prev_mpref_no
                     moe_pref_case_no_raw = str(prev_match.get("moe_pref_case_no_raw") or "")
                     moe_raw_out = copy.deepcopy(prev_match.get("moe_raw"))
+                    moe_last_seen_label = str(prev_match.get("moe_last_seen_label") or "")
+                    if prev_urls.get("moe_pdf"):
+                        moe_pdf_url_out = str(prev_urls["moe_pdf"])
                     if prev_match.get("status"):
                         status = str(prev_match["status"])
                     if prev_match.get("sample_type"):
@@ -905,7 +922,10 @@ def merge_sources(
                 "missing_sources": missing_sources,
                 "missing_scope": missing_scope,
                 "removal_confirmed": "",
+                "removal_confirmed_by_source": {"pref": "", "moe": ""},
                 "source_presence": source_presence,
+                "pref_last_seen_label": pref_last_seen_label,
+                "moe_last_seen_label": moe_last_seen_label,
                 "rapid_test_result": rapid_test_result,
                 "rapid_test_date": rapid_test_date,
                 "rapid_test_date_raw": rapid_test_date_raw,
@@ -920,19 +940,19 @@ def merge_sources(
                 "zone_lifted_status": zone_lifted_status,
                 "zone_lifted_display": zone_lifted_display,
                 "zone_lifted_raw": zone_lifted_raw,
-                "pref_raw": p_row,
+                "pref_raw": pref_raw_out,
                 "moe_raw": moe_raw_out,
                 "discrepancies": discrepancies,
                 "source_urls": {
-                    "pref": pref_url,
+                    "pref": pref_url_out,
                     "moe_index": MOE_INDEX_URL,
-                    "moe_pdf": moe_pdf_url,
+                    "moe_pdf": moe_pdf_url_out,
                 },
                 "manual": None,
             }
         )
 
-    # Principle 2(2), 2(3)(c), 2(4): Carry over previously published numbered cases that vanished completely
+    # Principle 2(2), 2(3)(c), 2(4) & AC: Carry over previously published numbered cases that vanished completely
     for p_idx, pc in enumerate(prev_cases):
         if p_idx in matched_prev_indices:
             continue
@@ -950,6 +970,7 @@ def merge_sources(
         if p_moe is not None or p_mpref is not None:
             c_missing_sources.append("moe")
 
+        prev_urls = carried.get("source_urls") if isinstance(carried.get("source_urls"), dict) else {}
         carried["key"] = ""
         carried["pref_listed"] = False
         carried["pref_removed"] = False
@@ -957,11 +978,14 @@ def merge_sources(
         carried["missing_sources"] = c_missing_sources
         carried["missing_scope"] = "all"
         carried["removal_confirmed"] = ""
+        carried["removal_confirmed_by_source"] = {"pref": "", "moe": ""}
+        carried.setdefault("pref_last_seen_label", "")
+        carried.setdefault("moe_last_seen_label", "")
         carried["manual"] = None
         carried["source_urls"] = {
-            "pref": pref_url,
-            "moe_index": MOE_INDEX_URL,
-            "moe_pdf": moe_pdf_url,
+            "pref": str(prev_urls.get("pref") or pref_url),
+            "moe_index": str(prev_urls.get("moe_index") or MOE_INDEX_URL),
+            "moe_pdf": str(prev_urls.get("moe_pdf") or moe_pdf_url),
         }
         records.append(carried)
 
@@ -1072,18 +1096,38 @@ def merge_sources(
         cands.sort(key=lambda x: (x[0], x[1]))
         rec = records[r_idx]
 
-        # Principle 3: removal_confirmed applies ONLY on official number keys (prio 1/2) when missing_from_source is True
+        # Principle 3 & AB: removal_confirmed is strictly per-source:
+        #   - prio 1 ('moe:<domestic_no>') confirms ONLY 'moe' missing
+        #   - prio 2 ('pref:<pref_no>') confirms ONLY 'pref' missing
+        rc_by_src = {"pref": "", "moe": ""}
         if rec["missing_from_source"]:
+            missing_set = set(rec.get("missing_sources") or [])
             for prio, _, entry in cands:
-                if prio in (1, 2):
-                    rc_text = str(entry.get("removal_confirmed", "") or "").strip()
-                    if rc_text:
-                        rec["removal_confirmed"] = rc_text
-                        if "pref" in rec["missing_sources"]:
-                            rec["pref_removed"] = True
-                        break
+                rc_text = str(entry.get("removal_confirmed", "") or "").strip()
+                if not rc_text:
+                    continue
+                if prio == 1 and "moe" in missing_set and not rc_by_src["moe"]:
+                    rc_by_src["moe"] = rc_text
+                elif prio == 2 and "pref" in missing_set and not rc_by_src["pref"]:
+                    rc_by_src["pref"] = rc_text
+
+            if "pref" in missing_set and rc_by_src["pref"]:
+                rec["pref_removed"] = True
+
+            # Backward-compatible removal_confirmed is non-empty ONLY when ALL missing sources are confirmed
+            if missing_set and all(bool(rc_by_src.get(s)) for s in missing_set):
+                if len(missing_set) == 1:
+                    only_src = next(iter(missing_set))
+                    rec["removal_confirmed"] = rc_by_src[only_src]
+                elif rc_by_src["pref"] == rc_by_src["moe"]:
+                    rec["removal_confirmed"] = rc_by_src["pref"]
+                else:
+                    rec["removal_confirmed"] = f"県: {rc_by_src['pref']} ／ 環境省: {rc_by_src['moe']}"
+            else:
+                rec["removal_confirmed"] = ""
         else:
             rec["removal_confirmed"] = ""
+        rec["removal_confirmed_by_source"] = rc_by_src
 
         # Apply note/links/verified_at using standard priority (entries with removal_confirmed only don't emit empty manual box)
         note_cands = [
@@ -1103,7 +1147,7 @@ def merge_sources(
                     f"不要な重複キーを整理してください。",
                 )
 
-    # Principle 2 & 3: Emit '要確認' warnings for every missing_from_source record lacking removal_confirmed
+    # Principle 2, 3 & AB: Emit '要確認' warnings for every unconfirmed missing source
     def _fmt_case_id_desc(rec: dict[str, Any]) -> str:
         parts: list[str] = []
         if rec.get("moe_case_no") is not None:
@@ -1115,27 +1159,37 @@ def merge_sources(
         return "・".join(parts) if parts else rec.get("key", "")
 
     for rec in records:
-        if not rec["missing_from_source"] or rec["removal_confirmed"]:
+        if not rec["missing_from_source"]:
             continue
-        scope = rec["missing_scope"]
+        rc_by_src = rec.get("removal_confirmed_by_source") or {}
+        unconfirmed = [
+            s for s in (rec.get("missing_sources") or []) if not str(rc_by_src.get(s) or "").strip()
+        ]
+        if not unconfirmed:
+            continue
         id_desc = _fmt_case_id_desc(rec)
-        if scope == "pref":
+        if unconfirmed == ["pref"]:
             _record_warning(
                 warnings,
                 f"要確認: 前回まで県公表されていた事例（県No.{rec['pref_no']} / {rec['municipality']} {rec['collection_date']} {rec['species']}）が"
-                f"今回の県資料に見当たりません。確認済みの場合は manual_overrides.json に removal_confirmed を記載してください。",
+                f"今回の県資料に見当たりません。確認済みの場合は manual_overrides.json の pref:{rec['pref_no']} に removal_confirmed を記載してください。",
             )
-        elif scope == "moe":
+        elif unconfirmed == ["moe"]:
             moe_parts = []
             if rec.get("moe_case_no") is not None:
                 moe_parts.append(f"国内{rec['moe_case_no']}例目")
             if rec.get("moe_pref_case_no") is not None:
                 moe_parts.append(f"県内{rec['moe_pref_case_no']}例目")
             moe_id = "・".join(moe_parts) or id_desc
+            moe_key_hint = (
+                f" moe:{rec['moe_case_no']} に removal_confirmed を記載してください。"
+                if rec.get("moe_case_no") is not None
+                else ""
+            )
             _record_warning(
                 warnings,
                 f"要確認: 前回まで環境省公表されていた事例（{moe_id} / {rec['municipality']} {rec['collection_date']} {rec['species']}）が"
-                f"今回の環境省資料に見当たりません。前回の環境省公表値を保持しています。",
+                f"今回の環境省資料に見当たりません。前回の環境省公表値を保持しています。{moe_key_hint}",
             )
         else:
             _record_warning(
@@ -1163,7 +1217,7 @@ def merge_sources(
             and rec["missing_scope"] == "all"
             and "pref" in rec["missing_sources"]
             and rec.get("pref_raw") is not None
-            and not rec["removal_confirmed"]
+            and not (rec.get("removal_confirmed_by_source") or {}).get("pref")
         ):
             p_src = rec["pref_raw"]
             tk = (
@@ -1280,6 +1334,52 @@ def check_unnumbered_row_decreases(
             normalize_compact(src.get("species")),
         )
 
+    def _extract_unnum_attrs(row: dict[str, Any], status: str) -> dict[str, Any]:
+        return {
+            "positive_count": row.get("positive_count"),
+            "sample_type": normalize_compact(row.get("sample_type")),
+            "zone_designated": str(row.get("zone_designated") or ""),
+            "status": status,
+        }
+
+    def _compatible_unnumbered_promotion(prev_a: dict[str, Any], cur_a: dict[str, Any]) -> bool:
+        """AF: Strict 1-to-1 compatibility for offsetting a vanished unnumbered row with a newly numbered row."""
+        # 1. positive_count must not conflict
+        p_cnt, c_cnt = prev_a["positive_count"], cur_a["positive_count"]
+        if p_cnt is not None and c_cnt is not None and p_cnt != c_cnt:
+            return False
+        # 2. sample_type must not conflict
+        p_st, c_st = prev_a["sample_type"], cur_a["sample_type"]
+        if p_st and c_st and p_st != c_st:
+            return False
+        # 3. zone_designated must not conflict
+        p_zd, c_zd = prev_a["zone_designated"], cur_a["zone_designated"]
+        if p_zd and c_zd and p_zd != c_zd:
+            return False
+        # 4. status must not contradict: negative cannot be promoted to confirmed or pending
+        if prev_a["status"] == STATUS_NEGATIVE and cur_a["status"] in (STATUS_CONFIRMED, STATUS_PENDING):
+            return False
+        return True
+
+    def _max_bipartite_match(adj: list[list[int]], right_count: int) -> int:
+        match_r = [-1] * right_count
+
+        def _dfs(u: int, seen: list[bool]) -> bool:
+            for v in adj[u]:
+                if seen[v]:
+                    continue
+                seen[v] = True
+                if match_r[v] == -1 or _dfs(match_r[v], seen):
+                    match_r[v] = u
+                    return True
+            return False
+
+        matched = 0
+        for u in range(len(adj)):
+            if _dfs(u, [False] * right_count):
+                matched += 1
+        return matched
+
     prev_moe_nos = {
         n for c in prev_cases if (n := _parse_case_no_int(c.get("moe_case_no"))) is not None
     }
@@ -1287,7 +1387,7 @@ def check_unnumbered_row_decreases(
         n for c in prev_cases if (n := _parse_case_no_int(c.get("moe_pref_case_no"))) is not None
     }
 
-    prev_moe_unnum: dict[tuple[str, str, str], int] = {}
+    prev_moe_unnum: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for pc in prev_cases:
         if (
             _has_live_moe_row(pc)
@@ -1295,11 +1395,13 @@ def check_unnumbered_row_decreases(
             and _parse_case_no_int(pc.get("moe_pref_case_no")) is None
         ):
             tk = _row_triple(pc, "moe_raw")
-            prev_moe_unnum[tk] = prev_moe_unnum.get(tk, 0) + 1
+            m_raw = pc.get("moe_raw") if isinstance(pc.get("moe_raw"), dict) else pc
+            p_status = classify_status(m_raw, None) if isinstance(pc.get("moe_raw"), dict) else str(pc.get("status") or "")
+            prev_moe_unnum.setdefault(tk, []).append(_extract_unnum_attrs(m_raw, p_status))
 
     if prev_moe_unnum:
-        cur_moe_unnum: dict[tuple[str, str, str], int] = {}
-        moe_promoted: dict[tuple[str, str, str], int] = {}
+        cur_moe_unnum: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        moe_promoted: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         for m_row in moe_data.get("iwate_rows", []):
             n_moe = _parse_case_no_int(m_row.get("moe_case_no"))
             n_mpref = _parse_case_no_int(m_row.get("moe_pref_case_no"))
@@ -1308,37 +1410,49 @@ def check_unnumbered_row_decreases(
                 str(m_row.get("collection_date") or ""),
                 normalize_compact(m_row.get("species")),
             )
+            c_attrs = _extract_unnum_attrs(m_row, classify_status(m_row, None))
             if n_moe is None and n_mpref is None:
-                cur_moe_unnum[tk] = cur_moe_unnum.get(tk, 0) + 1
+                cur_moe_unnum.setdefault(tk, []).append(c_attrs)
             else:
                 is_newly_numbered = (n_moe is not None and n_moe not in prev_moe_nos) or (
                     n_mpref is not None and n_mpref not in prev_moe_pref_nos
                 )
                 if is_newly_numbered:
-                    moe_promoted[tk] = moe_promoted.get(tk, 0) + 1
+                    moe_promoted.setdefault(tk, []).append(c_attrs)
 
-        for tk, prev_cnt in sorted(prev_moe_unnum.items()):
-            cur_cnt = cur_moe_unnum.get(tk, 0)
-            prom_cnt = moe_promoted.get(tk, 0)
-            if cur_cnt + prom_cnt < prev_cnt:
+        for tk, prev_list in sorted(prev_moe_unnum.items()):
+            cur_list = cur_moe_unnum.get(tk, [])
+            prom_list = moe_promoted.get(tk, [])
+            n_cur = len(cur_list)
+            adj: list[list[int]] = []
+            for pa in prev_list:
+                edges = list(range(n_cur))
+                for pi, ca in enumerate(prom_list):
+                    if _compatible_unnumbered_promotion(pa, ca):
+                        edges.append(n_cur + pi)
+                adj.append(edges)
+            matched = _max_bipartite_match(adj, n_cur + len(prom_list))
+            if matched < len(prev_list):
                 muni_name = IWATE_MUNICIPALITIES.get(tk[0], tk[0])
                 _record_warning(
                     warnings,
-                    f"要確認: 環境省公表の無番号行が前回より減少しました（{muni_name} {tk[1]} {tk[2]}: 前回{prev_cnt}件 -> 今回{cur_cnt}件・新規採番{prom_cnt}件）",
+                    f"要確認: 環境省公表の無番号行が前回より減少しました（{muni_name} {tk[1]} {tk[2]}: 前回{len(prev_list)}件 -> 今回{n_cur}件・新規採番一致{max(0, matched - n_cur)}件）",
                 )
 
     prev_pref_nos = {
         k for c in prev_cases if (k := _pref_no_key(c.get("pref_no"))) is not None
     }
-    prev_pref_unnum: dict[tuple[str, str, str], int] = {}
+    prev_pref_unnum: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for pc in prev_cases:
         if _has_live_pref_row(pc) and _pref_no_key(pc.get("pref_no")) is None:
             tk = _row_triple(pc, "pref_raw")
-            prev_pref_unnum[tk] = prev_pref_unnum.get(tk, 0) + 1
+            p_raw = pc.get("pref_raw") if isinstance(pc.get("pref_raw"), dict) else pc
+            p_status = classify_status(None, p_raw) if isinstance(pc.get("pref_raw"), dict) else str(pc.get("status") or "")
+            prev_pref_unnum.setdefault(tk, []).append(_extract_unnum_attrs(p_raw, p_status))
 
     if prev_pref_unnum:
-        cur_pref_unnum: dict[tuple[str, str, str], int] = {}
-        pref_promoted: dict[tuple[str, str, str], int] = {}
+        cur_pref_unnum: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        pref_promoted: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         for p_row in pref_data.get("rows", []):
             k = _pref_no_key(p_row.get("pref_no"))
             tk = (
@@ -1346,19 +1460,29 @@ def check_unnumbered_row_decreases(
                 str(p_row.get("collection_date") or ""),
                 normalize_compact(p_row.get("species")),
             )
+            c_attrs = _extract_unnum_attrs(p_row, classify_status(None, p_row))
             if k is None:
-                cur_pref_unnum[tk] = cur_pref_unnum.get(tk, 0) + 1
+                cur_pref_unnum.setdefault(tk, []).append(c_attrs)
             elif k not in prev_pref_nos:
-                pref_promoted[tk] = pref_promoted.get(tk, 0) + 1
+                pref_promoted.setdefault(tk, []).append(c_attrs)
 
-        for tk, prev_cnt in sorted(prev_pref_unnum.items()):
-            cur_cnt = cur_pref_unnum.get(tk, 0)
-            prom_cnt = pref_promoted.get(tk, 0)
-            if cur_cnt + prom_cnt < prev_cnt:
+        for tk, prev_list in sorted(prev_pref_unnum.items()):
+            cur_list = cur_pref_unnum.get(tk, [])
+            prom_list = pref_promoted.get(tk, [])
+            n_cur = len(cur_list)
+            adj = []
+            for pa in prev_list:
+                edges = list(range(n_cur))
+                for pi, ca in enumerate(prom_list):
+                    if _compatible_unnumbered_promotion(pa, ca):
+                        edges.append(n_cur + pi)
+                adj.append(edges)
+            matched = _max_bipartite_match(adj, n_cur + len(prom_list))
+            if matched < len(prev_list):
                 muni_name = IWATE_MUNICIPALITIES.get(tk[0], tk[0])
                 _record_warning(
                     warnings,
-                    f"要確認: 県公表の無番号行が前回より減少しました（{muni_name} {tk[1]} {tk[2]}: 前回{prev_cnt}件 -> 今回{cur_cnt}件・新規採番{prom_cnt}件）",
+                    f"要確認: 県公表の無番号行が前回より減少しました（{muni_name} {tk[1]} {tk[2]}: 前回{len(prev_list)}件 -> 今回{n_cur}件・新規採番一致{max(0, matched - n_cur)}件）",
                 )
 
 

@@ -540,7 +540,7 @@ def test_5_negative_and_pref_removed(tmp: Path) -> None:
     assert cb["zone_lifted_status"] == "解除"
     assert any("要確認" in msg for msg in res_b["meta"]["warnings"])
 
-    # Confirm removal on pref:1 -> marks pref_removed=True and clears warnings
+    # Confirm removal on pref:1 -> marks pref_removed=True, but MOE #60 disappearance still warns (AB)
     (w_b / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
         json.dumps(
             {"cases": {"pref:1": {"removal_confirmed": "陰性化のため県表から削除（2026-12-15 確認）"}}},
@@ -555,9 +555,35 @@ def test_5_negative_and_pref_removed(tmp: Path) -> None:
         )
     cb2 = res_b2["cases"][0]
     assert cb2["pref_removed"] is True
-    assert cb2["removal_confirmed"] == "陰性化のため県表から削除（2026-12-15 確認）"
-    assert res_b2["meta"]["warnings"] == [], f"5b confirmed: Unexpected warnings: {res_b2['meta']['warnings']}"
-    print("[PASS] (5) Negative transition & Pref removal verified (5a separate + preserved pref:1, 5b numbered MOE updated + removal_confirmed)")
+    assert cb2["removal_confirmed_by_source"]["pref"] == "陰性化のため県表から削除（2026-12-15 確認）"
+    assert cb2["removal_confirmed_by_source"]["moe"] == ""
+    assert any("要確認" in msg and "国内60例目" in msg for msg in res_b2["meta"]["warnings"])
+
+    # Also confirm moe:60 -> clears all warnings
+    (w_b / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
+        json.dumps(
+            {
+                "cases": {
+                    "pref:1": {"removal_confirmed": "陰性化のため県表から削除（2026-12-15 確認）"},
+                    "moe:60": {"removal_confirmed": "陰性化のため国内例目取消（2026-12-15 確認）"},
+                }
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf_b2):
+        res_b3 = iwate_monitor.run_monitor(
+            work_dir=w_b, pref_html_path=pref_b2, moe_pdf_path=dummy_pdf_b, moe_as_of_override="12月15日現在"
+        )
+    cb3 = res_b3["cases"][0]
+    assert cb3["pref_removed"] is True
+    assert cb3["removal_confirmed_by_source"]["pref"] == "陰性化のため県表から削除（2026-12-15 確認）"
+    assert cb3["removal_confirmed_by_source"]["moe"] == "陰性化のため国内例目取消（2026-12-15 確認）"
+    assert cb3["removal_confirmed"] != ""
+    assert res_b3["meta"]["warnings"] == [], f"5b both confirmed: Unexpected warnings: {res_b3['meta']['warnings']}"
+    print("[PASS] (5) Negative transition & Pref removal verified (5a separate + preserved pref:1, 5b per-source removal_confirmed)")
 
 
 def test_6_discrepancies(tmp: Path) -> None:
@@ -2918,6 +2944,393 @@ def test_40_review8_aa_pref_removed_with_unchanged_numbered_moe(tmp: Path) -> No
     print("[PASS] (40) REVIEW8 AA: Pref removal with unchanged numbered MOE preserved pref_no with persistent '要確認' and cleared on removal_confirmed")
 
 
+def test_41_review9_ab_per_source_removal_confirmed(tmp: Path) -> None:
+    """(41) REVIEW9 AB: removal_confirmed is strictly per-source (pref:<No.> vs moe:<No.>)."""
+    w = tmp / "t41_ab"
+    w.mkdir()
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    pref_1 = w / "pref1.html"
+    pref_1.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定"),
+        ),
+        encoding="utf-8",
+    )
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月15日", ""), encoding="utf-8")
+    pref_3birds = w / "pref_3birds.html"
+    pref_3birds.write_text(
+        make_pref_html(
+            "令和8年12月16日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "3", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定"),
+        ),
+        encoding="utf-8",
+    )
+
+    moe_other = [
+        "1例⽬", "11/1", "北海道", "1例⽬", "札幌市", "死亡野⿃", "マガモ", "ー",
+        "1", "ー", "ー", "H5亜型", "H5亜型⾼病原性", "11/5", "H5N1亜型⾼病原性", "11/5", "12/10解除",
+    ]
+    moe_60 = [
+        "60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定",
+    ]
+
+    # Run 1: Both sources present
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other, moe_60])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_1), "--moe-pdf", str(dummy_pdf)]) == 0
+
+    # Run 2: Pref empty + pref:1 removal_confirmed -> Pref warning cleared
+    manual_path = w / iwate_monitor.MANUAL_OVERRIDES_NAME
+    manual_path.write_text(
+        json.dumps({"cases": {"pref:1": {"removal_confirmed": "県表からの削除を確認（12/15）"}}}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other, moe_60])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)]) == 0
+    doc2 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert doc2["meta"]["warnings"] == [], f"AB Run 2: Unexpected warnings: {doc2['meta']['warnings']}"
+    assert doc2["cases"][0]["removal_confirmed_by_source"] == {"pref": "県表からの削除を確認（12/15）", "moe": ""}
+
+    # Run 3: MOE also vanishes -> pref:1 confirmation MUST NOT silence MOE missing warning
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)]) == 0
+    doc3 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc3["cases"]) == 1
+    c3 = doc3["cases"][0]
+    assert set(c3["missing_sources"]) == {"pref", "moe"}
+    assert c3["removal_confirmed_by_source"] == {"pref": "県表からの削除を確認（12/15）", "moe": ""}
+    assert c3["removal_confirmed"] == ""
+    assert any("要確認" in msg and "国内60例目" in msg for msg in doc3["meta"]["warnings"]), (
+        f"AB Run 3: Expected MOE missing warning, got {doc3['meta']['warnings']}"
+    )
+    html3 = (w / iwate_monitor.OUTPUT_HTML_NAME).read_text(encoding="utf-8")
+    assert "県表から削除済み（確認済み）／環境省の資料に見当たらない（要確認）" in html3
+
+    # Run 4: Pref No.1 republished with 3 birds while MOE still missing -> 3 birds applied + MOE missing warning!
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_3birds), "--moe-pdf", str(dummy_pdf)]) == 0
+    doc4 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    c4 = doc4["cases"][0]
+    assert c4["positive_count"] == 3, f"AB Run 4: Expected 3 birds, got {c4['positive_count']}"
+    assert c4["missing_sources"] == ["moe"]
+    assert c4["removal_confirmed_by_source"] == {"pref": "", "moe": ""}
+    assert c4["pref_removed"] is False
+    assert any("要確認" in msg and "国内60例目" in msg for msg in doc4["meta"]["warnings"]), (
+        f"AB Run 4: Expected MOE missing warning when Pref republished, got {doc4['meta']['warnings']}"
+    )
+    html4 = (w / iwate_monitor.OUTPUT_HTML_NAME).read_text(encoding="utf-8")
+    assert "前回まで環境省公表／今回の環境省資料に見当たらない（要確認）" in html4
+
+    # Run 5: Both Pref & MOE missing, and BOTH pref:1 and moe:60 have removal_confirmed -> all warnings cleared
+    manual_path.write_text(
+        json.dumps(
+            {
+                "cases": {
+                    "pref:1": {"removal_confirmed": "県表からの削除を確認（12/15）"},
+                    "moe:60": {"removal_confirmed": "環境省資料からの削除を確認（12/16）"},
+                }
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)]) == 0
+    doc5 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    c5 = doc5["cases"][0]
+    assert c5["removal_confirmed_by_source"] == {
+        "pref": "県表からの削除を確認（12/15）",
+        "moe": "環境省資料からの削除を確認（12/16）",
+    }
+    assert c5["removal_confirmed"] != ""
+    assert doc5["meta"]["warnings"] == [], f"AB Run 5: Expected 0 warnings, got {doc5['meta']['warnings']}"
+    html5 = (w / iwate_monitor.OUTPUT_HTML_NAME).read_text(encoding="utf-8")
+    assert "県表・環境省公表資料から削除済み（確認済み）" in html5
+    print("[PASS] (41) REVIEW9 AB: removal_confirmed strictly isolated per source (pref vs moe), republished Pref updates count while keeping MOE warning")
+
+
+def test_42_review9_ac_preserve_raw_as_of_and_pdf_url_on_missing(tmp: Path) -> None:
+    """(42) REVIEW9 AC: Missing source preserves previous pref_raw/moe_raw, last_seen_label, and historical moe_pdf URL."""
+    w = tmp / "t42_ac"
+    w.mkdir()
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    pref_1 = w / "pref1.html"
+    pref_1.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "12月14日解除"),
+        ),
+        encoding="utf-8",
+    )
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月15日", ""), encoding="utf-8")
+
+    moe_other = [
+        "1例⽬", "11/1", "北海道", "1例⽬", "札幌市", "死亡野⿃", "マガモ", "ー",
+        "1", "ー", "ー", "H5亜型", "H5亜型⾼病原性", "11/5", "H5N1亜型⾼病原性", "11/5", "12/10解除",
+    ]
+    moe_60 = [
+        "60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "12/14解除",
+    ]
+
+    old_pdf_url = "https://www.env.go.jp/content/old_0001.pdf"
+    new_pdf_url = "https://www.env.go.jp/content/new_0002.pdf"
+
+    # Run 1: Both sources present
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other, moe_60])):
+        assert iwate_monitor.main([
+            "--work-dir", str(w),
+            "--pref-html", str(pref_1),
+            "--moe-pdf", str(dummy_pdf),
+            "--moe-pdf-url", old_pdf_url,
+            "--moe-as-of", "12月11日現在",
+        ]) == 0
+
+    # Run 2: Pref empty -> pref_raw (H5亜型陽性) and pref_last_seen_label MUST be preserved
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other, moe_60])):
+        assert iwate_monitor.main([
+            "--work-dir", str(w),
+            "--pref-html", str(pref_empty),
+            "--moe-pdf", str(dummy_pdf),
+            "--moe-pdf-url", old_pdf_url,
+            "--moe-as-of", "12月11日現在",
+        ]) == 0
+    doc2 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    c2 = doc2["cases"][0]
+    assert c2["pref_raw"] is not None, "AC Run 2: pref_raw was lost when Pref became empty"
+    assert c2["pref_raw"]["gene_test_result"] == "H5亜型陽性"
+    assert c2["pref_last_seen_label"] == "令和8年12月14日更新"
+    assert c2["source_urls"]["moe_pdf"] == old_pdf_url
+
+    # Run 3: MOE also empty with new PDF URL & new as_of -> carried case keeps old_0001.pdf & 12月11日現在!
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other])):
+        assert iwate_monitor.main([
+            "--work-dir", str(w),
+            "--pref-html", str(pref_empty),
+            "--moe-pdf", str(dummy_pdf),
+            "--moe-pdf-url", new_pdf_url,
+            "--moe-as-of", "12月15日現在",
+        ]) == 0
+    doc3 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    c3 = doc3["cases"][0]
+    assert c3["pref_raw"] is not None and c3["pref_raw"]["gene_test_result"] == "H5亜型陽性"
+    assert c3["pref_last_seen_label"] == "令和8年12月14日更新"
+    assert c3["moe_raw"] is not None
+    assert c3["moe_last_seen_label"] == "12月11日現在"
+    assert c3["source_urls"]["moe_pdf"] == old_pdf_url, (
+        f"AC Run 3: Expected historical URL {old_pdf_url}, got {c3['source_urls']['moe_pdf']}"
+    )
+    assert doc3["meta"]["moe_pdf_url"] == new_pdf_url
+    print("[PASS] (42) REVIEW9 AC: Missing sources preserve pref_raw (H5亜型陽性), last_seen_label, and historical moe_pdf URL")
+
+
+def test_43_review9_ad1_mid_pdf_header_change_fails(tmp: Path) -> None:
+    """(43) REVIEW9 AD-1: Changed column header on page 2 of MOE PDF must exit 1 and preserve existing 3 files byte-for-byte."""
+    w = tmp / "t43_ad1"
+    w.mkdir()
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月14日", ""), encoding="utf-8")
+
+    header1 = ["令和８（2026）年シーズンの野⿃の⿃インフルエンザ発⽣状況"] + [""] * 16
+    header2_ok = [
+        "野⿃国内\n○例⽬", "回収⽇\n採取⽇", "都道府県", "都道府県内\n○例⽬", "市町村",
+        "検体の種類", "種名", "国内希少\n野⽣動植物種", "陽性個体数", "結果",
+        "結果判明⽇", "HA亜型", "病原性", "結果判明⽇", "最終判定", "指定⽇", "解除⽇",
+    ]
+    moe_other = [
+        "1例⽬", "11/1", "北海道", "1例⽬", "札幌市", "死亡野⿃", "マガモ", "ー",
+        "1", "ー", "ー", "H5亜型", "H5亜型⾼病原性", "11/5", "H5N1亜型⾼病原性", "11/5", "12/10解除",
+    ]
+    moe_iwate = [
+        "疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定",
+    ]
+
+    # Run 1: Baseline valid state
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)]) == 0
+    before = snapshot_bytes(w)
+
+    # Run 2: 2-page PDF where page 2 changes '陽性個体数' -> '陽性個体数（変更後）'
+    header2_bad = list(header2_ok)
+    header2_bad[8] = "陽性個体数（変更後）"
+    p1 = MagicMock()
+    p1.extract_tables.return_value = [[header1, header2_ok, moe_other]]
+    p2 = MagicMock()
+    p2.extract_tables.return_value = [[header1, header2_bad, moe_iwate]]
+    pdf_2p = MagicMock()
+    pdf_2p.pages = [p1, p2]
+    pdf_2p.__enter__.return_value = pdf_2p
+    pdf_2p.__exit__.return_value = False
+
+    with patch("iwate_parse.pdfplumber.open", return_value=pdf_2p):
+        rc = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc == 1, f"AD-1: Expected exit 1 on page 2 header change, got {rc}"
+    assert snapshot_bytes(w) == before, "AD-1: Existing 3 output files were modified on header-change failure"
+    print("[PASS] (43) REVIEW9 AD-1: Page 2 MOE header change exited 1 and preserved existing 3 files byte-for-byte")
+
+
+def test_44_review9_ad2_blank_prefecture_cell_on_iwate_row_fails(tmp: Path) -> None:
+    """(44) REVIEW9 AD-2: Blank prefecture cell with Iwate municipality name must exit 1 and preserve existing 3 files."""
+    # Verify GeoJSON 33 municipality names match IWATE_MUNICIPALITIES and all 33 are unique
+    gj = json.loads((ROOT / iwate_monitor.GEOJSON_NAME).read_text(encoding="utf-8"))
+    gj_names = [ft["properties"]["name"] for ft in gj["features"]]
+    assert len(gj_names) == 33 and len(set(gj_names)) == 33
+    assert set(gj_names) == set(common.IWATE_MUNICIPALITIES.values())
+
+    w = tmp / "t44_ad2"
+    w.mkdir()
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月14日", ""), encoding="utf-8")
+
+    moe_other = [
+        "1例⽬", "11/1", "北海道", "1例⽬", "札幌市", "死亡野⿃", "マガモ", "ー",
+        "1", "ー", "ー", "H5亜型", "H5亜型⾼病原性", "11/5", "H5N1亜型⾼病原性", "11/5", "12/10解除",
+    ]
+    # Run 1: Baseline with other-prefecture row only
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)]) == 0
+    before = snapshot_bytes(w)
+
+    # Run 2: Add Iwate pending row with blank Prefecture cell and municipality '盛岡市'
+    moe_blank_pref = [
+        "疑い\n事例", "12/9", "", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other, moe_blank_pref])):
+        rc = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc == 1, f"AD-2: Expected exit 1 on blank prefecture cell for 盛岡市, got {rc}"
+    assert snapshot_bytes(w) == before, "AD-2: Existing 3 output files were modified on blank-prefecture failure"
+    print("[PASS] (44) REVIEW9 AD-2: Blank prefecture cell with Iwate municipality (盛岡市) exited 1 and preserved existing 3 files byte-for-byte")
+
+
+def test_45_review9_af_unnumbered_decrease_strict_offset(tmp: Path) -> None:
+    """(45) REVIEW9 AF: Unnumbered negative 1-bird row cannot be offset by newly numbered confirmed 2-bird row;
+    control pending 1-bird row promoted to confirmed 1-bird with same sample_type/zone_designated offsets cleanly."""
+    w = tmp / "t45_af"
+    w.mkdir()
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月14日", ""), encoding="utf-8")
+
+    # Run 1: Unnumbered negative 1-bird row in MOE
+    moe_unnum_neg = [
+        "－", "12/9", "岩⼿県", "－", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5/H7以外",
+        "陰性（⾼病原性でない、その他⿃インフルエンザウイルス）", "12/12",
+        "陰性（⾼病原性でない、その他⿃インフルエンザウイルス）", "12/10", "12/12解除",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_unnum_neg])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)]) == 0
+
+    # Run 2: Replaced by newly numbered confirmed 2-bird row -> MUST exit 0, publish 1 confirmed, AND warn about unnumbered decrease!
+    moe_new_conf_2 = [
+        "60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "2", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_new_conf_2])):
+        rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc2 == 0
+    doc2 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc2["cases"]) == 1 and doc2["cases"][0]["status"] == common.STATUS_CONFIRMED
+    assert any("要確認" in msg and "無番号行が前回より減少" in msg for msg in doc2["meta"]["warnings"]), (
+        f"AF: Expected unnumbered decrease warning, got {doc2['meta']['warnings']}"
+    )
+
+    # Control: Unnumbered pending 1-bird row promoted to confirmed 1-bird with same sample_type & zone_designated -> NO decrease warning
+    w_c = tmp / "t45_af_ctrl"
+    w_c.mkdir()
+    dummy_pdf_c = w_c / "dummy.pdf"
+    dummy_pdf_c.write_bytes(b"%PDF-1.4")
+    pref_empty_c = w_c / "pref_empty.html"
+    pref_empty_c.write_text(make_pref_html("令和8年12月14日", ""), encoding="utf-8")
+
+    moe_unnum_pend = [
+        "疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定",
+    ]
+    moe_prom_conf_1 = [
+        "60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_unnum_pend])):
+        assert iwate_monitor.main(["--work-dir", str(w_c), "--pref-html", str(pref_empty_c), "--moe-pdf", str(dummy_pdf_c)]) == 0
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_prom_conf_1])):
+        assert iwate_monitor.main(["--work-dir", str(w_c), "--pref-html", str(pref_empty_c), "--moe-pdf", str(dummy_pdf_c)]) == 0
+    doc_c = json.loads((w_c / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc_c["cases"]) == 1 and doc_c["cases"][0]["status"] == common.STATUS_CONFIRMED
+    assert doc_c["meta"]["warnings"] == [], f"AF control: Unexpected warnings: {doc_c['meta']['warnings']}"
+    print("[PASS] (45) REVIEW9 AF: Negative 1-bird unnumbered decrease not masked by confirmed 2-bird promotion; compatible pending->confirmed control offsets cleanly")
+
+
+def test_46_review9_ag_attribute_key_ignored_on_carried_over_only(tmp: Path) -> None:
+    """(46) REVIEW9 AG: Attribute manual override key is NOT applied to a carried-over record absent from all current sources."""
+    w = tmp / "t46_ag"
+    w.mkdir()
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    pref_1 = w / "pref1.html"
+    pref_1.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定"),
+        ),
+        encoding="utf-8",
+    )
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月15日", ""), encoding="utf-8")
+
+    moe_other = [
+        "1例⽬", "11/1", "北海道", "1例⽬", "札幌市", "死亡野⿃", "マガモ", "ー",
+        "1", "ー", "ー", "H5亜型", "H5亜型⾼病原性", "11/5", "H5N1亜型⾼病原性", "11/5", "12/10解除",
+    ]
+    moe_60 = [
+        "60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定",
+    ]
+
+    # Run 1: Register Pref No.1 + MOE #60/pref#1
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other, moe_60])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_1), "--moe-pdf", str(dummy_pdf)]) == 0
+
+    # Run 2: Remove from BOTH sources + add new attribute key '03201:2026-12-09:オオハクチョウ'
+    (w / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
+        json.dumps(
+            {"cases": {"03201:2026-12-09:オオハクチョウ": {"note": "保持行への新規属性注記テスト"}}},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other])):
+        rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc2 == 0
+    doc2 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc2["cases"]) == 1
+    c = doc2["cases"][0]
+    assert c["missing_from_source"] is True and c["missing_scope"] == "all"
+    assert c["manual"] is None, f"AG: Attribute key should NOT attach to carried-over record, got {c['manual']}"
+    assert any(
+        "要確認" in msg and "03201:2026-12-09:オオハクチョウ" in msg and "該当する事例がない" in msg
+        for msg in doc2["meta"]["warnings"]
+    ), f"AG: Expected 0-match manual key warning, got {doc2['meta']['warnings']}"
+    print("[PASS] (46) REVIEW9 AG: Attribute key not applied to carried-over record and emitted 0-match '要確認' warning")
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="iwate-verify-"))
     try:
@@ -2961,7 +3374,13 @@ def main() -> int:
         test_38_review8_y_discrepant_count_negative_does_not_absorb_confirmed(tmp)
         test_39_review8_z_lifted_then_negative_and_removal_confirmed_lifecycle(tmp)
         test_40_review8_aa_pref_removed_with_unchanged_numbered_moe(tmp)
-        print("=== ALL 40 BACKEND VERIFICATION SCENARIOS PASSED ===")
+        test_41_review9_ab_per_source_removal_confirmed(tmp)
+        test_42_review9_ac_preserve_raw_as_of_and_pdf_url_on_missing(tmp)
+        test_43_review9_ad1_mid_pdf_header_change_fails(tmp)
+        test_44_review9_ad2_blank_prefecture_cell_on_iwate_row_fails(tmp)
+        test_45_review9_af_unnumbered_decrease_strict_offset(tmp)
+        test_46_review9_ag_attribute_key_ignored_on_carried_over_only(tmp)
+        print("=== ALL 46 BACKEND VERIFICATION SCENARIOS PASSED ===")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

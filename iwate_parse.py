@@ -14,6 +14,8 @@ from common import (
     DASH_CHARS,
     IWATE_PREF_URL,
     MOE_INDEX_URL,
+    MUNICIPALITY_ALIASES,
+    MUNICIPALITY_NAME_TO_CODE,
     SEASON_START_YEAR,
     format_month_day,
     is_empty_or_dash,
@@ -283,62 +285,130 @@ def parse_moe_index_html(html: str, base_url: str = MOE_INDEX_URL) -> dict[str, 
     }
 
 
-def _detect_moe_column_map(table: list[list[str | None]]) -> tuple[dict[str, int] | None, int]:
-    """Detect the 17-column header row in an MOE PDF table by column name.
+MOE_EXACT_HEADER_MAP: dict[str, set[str]] = {
+    "case_no": {"野鳥国内○例目", "野鳥国内〇例目", "野鳥国内例目", "国内○例目", "国内例目"},
+    "collection_date": {"回収日採取日", "回収日/採取日", "回収日・採取日", "回収日", "採取日"},
+    "prefecture": {"都道府県"},
+    "pref_case_no": {"都道府県内○例目", "都道府県内〇例目", "都道府県内例目"},
+    "municipality": {"市町村", "市区町村"},
+    "sample_type": {"検体の種類"},
+    "species": {"種名"},
+    "rare_species": {"国内希少野生動植物種", "国内希少種", "希少野生動植物種", "希少種"},
+    "positive_count": {"陽性個体数", "陽性数"},
+    "rapid_result": {"結果"},
+    "ha_subtype": {"HA亜型", "亜型"},
+    "gene_pathogenicity": {"病原性"},
+    "final_result": {"最終判定"},
+    "zone_designated": {"指定日"},
+    "zone_lifted": {"解除日"},
+}
+MOE_RESULT_DATE_HEADERS = {"結果判明日", "判明日"}
+
+
+def _is_moe_header_like_cell(cell_compact: str) -> bool:
+    if not cell_compact:
+        return False
+    if cell_compact in {"都道府県", "種名", "結果", "病原性"}:
+        return True
+    return any(
+        kw in cell_compact
+        for kw in (
+            "野鳥国内",
+            "回収日",
+            "採取日",
+            "都道府県内",
+            "市町村",
+            "市区町村",
+            "検体の種類",
+            "希少",
+            "陽性個体数",
+            "陽性数",
+            "結果判明日",
+            "判明日",
+            "HA亜型",
+            "最終判定",
+            "指定日",
+            "解除日",
+        )
+    )
+
+
+def _is_moe_header_like_row(cells: list[str]) -> bool:
+    """Return True if a row looks like the 2nd-tier MOE column header (4+ header-like cells)."""
+    if not cells:
+        return False
+    hits = sum(1 for c in cells if _is_moe_header_like_cell(normalize_compact(c)))
+    return hits >= 4
+
+
+def _parse_moe_header_row(row: list[str | None]) -> dict[str, int] | None:
+    """Strictly validate a 17-column MOE header row against known exact column headers."""
+    if not row or len(row) < 15:
+        return None
+    cells = [normalize_compact(c) for c in row]
+    col_map: dict[str, int] = {}
+    result_date_indices: list[int] = []
+
+    for idx, c in enumerate(cells):
+        if not c:
+            continue
+        if c in MOE_RESULT_DATE_HEADERS:
+            result_date_indices.append(idx)
+            continue
+        matched_key: str | None = None
+        for key, allowed in MOE_EXACT_HEADER_MAP.items():
+            if c in allowed:
+                matched_key = key
+                break
+        if matched_key is None or matched_key in col_map:
+            return None
+        col_map[matched_key] = idx
+
+    if len(result_date_indices) != 2:
+        return None
+    col_map["rapid_date"] = result_date_indices[0]
+    col_map["gene_date"] = result_date_indices[1]
+
+    if not all(k in col_map for k in MOE_REQUIRED_COLUMNS):
+        return None
+    return col_map
+
+
+def _detect_moe_column_map(
+    table: list[list[str | None]],
+    page_idx: int = 0,
+) -> tuple[dict[str, int] | None, int]:
+    """Detect and strictly validate the 17-column header row in an MOE PDF table.
 
     Returns (col_map, header_end_row_index).
+    Raises ValueError if a header-like row deviates from known expected headers (AD-1).
     """
     for row_idx, row in enumerate(table[:5]):
-        if not row or len(row) < 15:
+        if not row:
             continue
-        cells = [normalize_compact(c) for c in row]
-        col_map: dict[str, int] = {}
-        result_date_indices: list[int] = []
-
-        for idx, c in enumerate(cells):
-            if not c:
-                continue
-            if "野鳥国内" in c and "例目" in c:
-                col_map["case_no"] = idx
-            elif "回収日" in c or "採取日" in c:
-                col_map["collection_date"] = idx
-            elif c == "都道府県":
-                col_map["prefecture"] = idx
-            elif "都道府県内" in c and "例目" in c:
-                col_map["pref_case_no"] = idx
-            elif "市町村" in c:
-                col_map["municipality"] = idx
-            elif "検体の種類" in c:
-                col_map["sample_type"] = idx
-            elif c == "種名":
-                col_map["species"] = idx
-            elif "希少" in c:
-                col_map["rare_species"] = idx
-            elif "陽性個体数" in c or "陽性数" in c:
-                col_map["positive_count"] = idx
-            elif c == "結果" and "rapid_result" not in col_map:
-                col_map["rapid_result"] = idx
-            elif "結果判明日" in c or c == "判明日":
-                result_date_indices.append(idx)
-            elif "HA亜型" in c or "亜型" in c:
-                col_map["ha_subtype"] = idx
-            elif c == "病原性":
-                col_map["gene_pathogenicity"] = idx
-            elif "最終判定" in c:
-                col_map["final_result"] = idx
-            elif "指定日" in c:
-                col_map["zone_designated"] = idx
-            elif "解除日" in c:
-                col_map["zone_lifted"] = idx
-
-        if len(result_date_indices) >= 2:
-            col_map["rapid_date"] = result_date_indices[0]
-            col_map["gene_date"] = result_date_indices[1]
-
-        if all(k in col_map for k in MOE_REQUIRED_COLUMNS):
+        cells = [normalize_text(c) for c in row]
+        if _is_moe_header_like_row(cells):
+            col_map = _parse_moe_header_row(row)
+            if col_map is None:
+                page_note = f" {page_idx}ページ目" if page_idx else ""
+                raise ValueError(
+                    f"環境省PDF{page_note}で見出し行の形式が想定と異なります: {cells!r}"
+                )
             return col_map, row_idx + 1
 
     return None, 0
+
+
+def _is_iwate_municipality_name(muni_raw: str) -> bool:
+    """Return True if muni_raw matches any of Iwate Prefecture's 33 unique municipality names."""
+    s = normalize_compact(muni_raw)
+    if not s:
+        return False
+    if s.startswith("岩手県"):
+        s = s[len("岩手県") :]
+    s = re.sub(r"^[^市町村]+郡", "", s)
+    s = MUNICIPALITY_ALIASES.get(s, s)
+    return s in MUNICIPALITY_NAME_TO_CODE
 
 
 def _is_moe_data_row(cells: list[str], col_map: dict[str, int]) -> bool:
@@ -401,7 +471,7 @@ def parse_moe_pdf(
             for table in tables:
                 if not table:
                     continue
-                detected_map, start_row = _detect_moe_column_map(table)
+                detected_map, start_row = _detect_moe_column_map(table, page_idx=page_idx)
                 if detected_map is not None:
                     active_col_map = detected_map
                     expected_col_count = len(table[start_row - 1])
@@ -415,27 +485,42 @@ def parse_moe_pdf(
                 for row in rows_to_scan:
                     if not row:
                         continue
+                    cells = [normalize_text(c) for c in row]
+                    if not any(cells):
+                        continue
+                    # AD-1: Strictly validate any repeated or mid-table 2nd-tier header row
+                    if _is_moe_header_like_row(cells):
+                        re_map = _parse_moe_header_row(row)
+                        if re_map is None:
+                            raise ValueError(
+                                f"環境省PDF {page_idx}ページ目で見出し行の形式が想定と異なります: {cells!r}"
+                            )
+                        active_col_map = re_map
+                        expected_col_count = len(row)
+                        continue
                     if expected_col_count and len(row) != expected_col_count:
                         # Skip title/footer single-cell banners, but guard against column shift on data-like rows
-                        non_empty = [normalize_text(c) for c in row if normalize_text(c)]
+                        non_empty = [c for c in cells if c]
                         if len(non_empty) >= 5:
                             raise ValueError(
                                 f"環境省PDF {page_idx}ページ目で列数が変化しました: {len(row)}列 (期待: {expected_col_count}列)"
                             )
                         continue
 
-                    cells = [normalize_text(c) for c in row]
-                    if not any(cells):
-                        continue
                     pref_idx = active_col_map["prefecture"]
-                    is_iwate_row = (
-                        len(cells) > pref_idx
-                        and normalize_compact(cells[pref_idx]) == "岩手県"
-                    )
+                    muni_idx = active_col_map["municipality"]
+                    pref_compact = normalize_compact(cells[pref_idx]) if len(cells) > pref_idx else ""
+                    muni_compact = normalize_compact(cells[muni_idx]) if len(cells) > muni_idx else ""
+                    is_iwate_row = pref_compact == "岩手県"
                     if not _is_moe_data_row(cells, active_col_map):
                         if is_iwate_row:
                             raise ValueError(
                                 f"環境省PDF {page_idx}ページ目の岩手県行で必須項目（事例番号・回収日等）が欠損または解析不能です: {cells!r}"
+                            )
+                        # AD-2: Blank/dash prefecture cell with an Iwate 33-municipality name
+                        if is_empty_or_dash(pref_compact) and _is_iwate_municipality_name(muni_compact):
+                            raise ValueError(
+                                f"環境省PDF {page_idx}ページ目で岩手県行の都道府県セルが欠損しています（市町村={muni_compact}）: {cells!r}"
                             )
                         continue
 

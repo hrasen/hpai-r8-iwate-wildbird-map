@@ -240,6 +240,7 @@ function buildMissingStatusFixture() {
     missing_sources: ['pref'],
     missing_scope: 'all',
     removal_confirmed: '陰性のため県表から削除（2026-12-15 確認）',
+    removal_confirmed_by_source: { pref: '陰性のため県表から削除（2026-12-15 確認）', moe: '' },
     discrepancies: {},
   };
   const dataJs = 'const DATA = ' + JSON.stringify([missingAllCase, missingPrefCase, confirmedRemovedCase]).replace(/<\//g, '<\\/') + ';';
@@ -248,6 +249,113 @@ function buildMissingStatusFixture() {
     `/* DATA_START */\n${dataJs}\n/* DATA_END */`
   );
   const tmpFile = path.join(os.tmpdir(), `iwate-missing-fixture-${Date.now()}.html`);
+  fs.writeFileSync(tmpFile, fixtureHtml, 'utf8');
+  return tmpFile;
+}
+
+function buildReview9AbAcFixture() {
+  const baseCase = jsonData.cases[0];
+  const abPartialConfirmed = {
+    ...baseCase,
+    key: 'moe:70',
+    status: 'confirmed',
+    status_label: '高病原性確定',
+    municipality: '盛岡市',
+    municipality_code: '03201',
+    species: 'オオハクチョウ',
+    moe_case_no: 70,
+    moe_case_no_raw: '70例目',
+    moe_pref_case_no: 1,
+    moe_pref_case_no_raw: '1例目',
+    pref_no: '1',
+    pref_listed: false,
+    pref_removed: true,
+    missing_from_source: true,
+    missing_sources: ['pref', 'moe'],
+    missing_scope: 'all',
+    removal_confirmed: '',
+    removal_confirmed_by_source: {
+      pref: '県表からの削除を確認（12/15）',
+      moe: '',
+    },
+    pref_last_seen_label: '令和8年12月14日更新',
+    moe_last_seen_label: '12月11日現在',
+    discrepancies: {},
+  };
+  const acPrefMissing = {
+    ...baseCase,
+    key: 'moe:71',
+    status: 'confirmed',
+    status_label: '高病原性確定',
+    municipality: '滝沢市',
+    municipality_code: '03216',
+    species: 'ハシブトガラス',
+    moe_case_no: 71,
+    moe_case_no_raw: '71例目',
+    moe_pref_case_no: 2,
+    moe_pref_case_no_raw: '2例目',
+    pref_no: '2',
+    pref_listed: false,
+    pref_removed: false,
+    missing_from_source: true,
+    missing_sources: ['pref'],
+    missing_scope: 'pref',
+    removal_confirmed: '',
+    removal_confirmed_by_source: { pref: '', moe: '' },
+    pref_last_seen_label: '令和8年12月14日更新',
+    moe_last_seen_label: '12月15日現在',
+    pref_raw: {
+      ...(baseCase.pref_raw || {}),
+      pref_no: '2',
+      rapid_test_result: '陽性',
+      gene_test_result: 'H5亜型陽性',
+      pathogenicity_result: '高病原性',
+    },
+    discrepancies: {},
+  };
+  const acMoeMissing = {
+    ...baseCase,
+    key: 'moe:72',
+    status: 'confirmed',
+    status_label: '高病原性確定',
+    municipality: '一関市',
+    municipality_code: '03209',
+    species: 'マガモ',
+    moe_case_no: 72,
+    moe_case_no_raw: '72例目',
+    moe_pref_case_no: 3,
+    moe_pref_case_no_raw: '3例目',
+    pref_no: '3',
+    pref_listed: true,
+    pref_removed: false,
+    missing_from_source: true,
+    missing_sources: ['moe'],
+    missing_scope: 'moe',
+    removal_confirmed: '',
+    removal_confirmed_by_source: { pref: '', moe: '' },
+    pref_last_seen_label: '令和8年12月15日更新',
+    moe_last_seen_label: '12月11日現在',
+    source_urls: {
+      pref: (baseCase.source_urls && baseCase.source_urls.pref) || 'https://www.pref.iwate.jp/kurashikankyou/shizen/yasei/1049896/1102666.html',
+      moe_index: (baseCase.source_urls && baseCase.source_urls.moe_index) || 'https://www.env.go.jp/nature/dobutsu/bird_flu/',
+      moe_pdf: 'https://www.env.go.jp/content/old_0001.pdf',
+    },
+    discrepancies: {},
+  };
+  const nextMeta = {
+    ...jsonData.meta,
+    moe_pdf_url: 'https://www.env.go.jp/content/new_0002.pdf',
+    moe_as_of_label: '12月15日現在',
+    warnings: [
+      '要確認: 前回まで環境省公表されていた事例（国内70例目・県内1例目 / 盛岡市 2026-12-09 オオハクチョウ）が今回の環境省資料に見当たりません。前回の環境省公表値を保持しています。',
+    ],
+  };
+  const dataJs = 'const DATA = ' + JSON.stringify([abPartialConfirmed, acPrefMissing, acMoeMissing]).replace(/<\//g, '<\\/') + ';';
+  const metaJs = 'const META = ' + JSON.stringify(nextMeta).replace(/<\//g, '<\\/') + ';';
+  const fixtureHtml = html
+    .replace(/\/\* DATA_START \*\/[\s\S]*?\/\* DATA_END \*\//, `/* DATA_START */\n${dataJs}\n/* DATA_END */`)
+    .replace(/\/\* META_START \*\/[\s\S]*?\/\* META_END \*\//, `/* META_START */\n${metaJs}\n/* META_END */`);
+  const tmpFile = path.join(os.tmpdir(), `iwate-review9-abac-fixture-${Date.now()}.html`);
   fs.writeFileSync(tmpFile, fixtureHtml, 'utf8');
   return tmpFile;
 }
@@ -270,6 +378,7 @@ const VIEWPORTS = [
   const discFixture = buildDiscrepancyFixture();
   const envWaterFixture = buildEnvWaterFixture();
   const missingFixture = buildMissingStatusFixture();
+  const review9Fixture = buildReview9AbAcFixture();
 
   try {
     const targetUrl = pathToFileURL(htmlPath).href;
@@ -545,6 +654,55 @@ const VIEWPORTS = [
     console.log('[PASS] Chromium REVIEW8 fixture: missing_from_source (all & pref) and removal_confirmed render in table, popup, and detail');
     await missCtx.close();
 
+    // REVIEW9 AB & AC: Per-source removal_confirmed + preserved pref_raw / as_of / historical PDF URL
+    const r9Ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false });
+    const r9Page = await r9Ctx.newPage();
+    const r9Errors = [];
+    r9Page.on('pageerror', e => r9Errors.push(e.message));
+    r9Page.on('console', m => { if (m.type() === 'error') r9Errors.push(m.text()); });
+
+    await r9Page.goto(pathToFileURL(review9Fixture).href, { waitUntil: 'domcontentloaded' });
+    await r9Page.waitForFunction(() => document.querySelectorAll('#map svg path.leaflet-interactive').length === 33);
+    await r9Page.waitForTimeout(300);
+
+    // AB: Pref confirmed + MOE unconfirmed missing -> source-specific label AND visible warnings-box
+    const abLabel = '県表から削除済み（確認済み）／環境省の資料に見当たらない（要確認）';
+    const abRowTxt = await r9Page.locator('#table tbody tr[data-key="moe:70"]').innerText();
+    assert(abRowTxt.includes(abLabel), `AB Chromium table missing '${abLabel}': ${abRowTxt}`);
+    const warnDisplay = await r9Page.locator('#warnings-box').evaluate(el => getComputedStyle(el).display);
+    const warnTxt = await r9Page.locator('#warnings-box').innerText();
+    assert.notEqual(warnDisplay, 'none', 'AB Chromium #warnings-box should be visible');
+    assert(warnTxt.includes('要確認') && warnTxt.includes('国内70例目'), `AB Chromium warnings-box mismatch: ${warnTxt}`);
+
+    await r9Page.locator('#table tbody tr[data-key="moe:70"]').click();
+    await r9Page.waitForTimeout(250);
+    const abPopTxt = await r9Page.locator('#map .leaflet-popup .leaflet-popup-content-wrapper').innerText();
+    const abDetTxt = await r9Page.locator('#detail').innerText();
+    for (const [area, txt] of [['popup', abPopTxt], ['detail', abDetTxt]]) {
+      assert(txt.includes(abLabel), `AB Chromium ${area} missing '${abLabel}': ${txt}`);
+      assert(txt.includes('県表からの削除を確認（12/15）'), `AB Chromium ${area} missing pref confirm memo: ${txt}`);
+    }
+
+    // AC (Pref missing): Detail shows preserved gene_test_result 'H5亜型陽性' and '令和8年12月14日更新の県資料による'
+    await r9Page.locator('#table tbody tr[data-key="moe:71"]').click();
+    await r9Page.waitForTimeout(250);
+    const ac1DetTxt = await r9Page.locator('#detail').innerText();
+    assert(ac1DetTxt.includes('H5亜型陽性'), `AC Chromium pref-missing detail missing H5亜型陽性: ${ac1DetTxt}`);
+    assert(ac1DetTxt.includes('令和8年12月14日更新の県資料による'), `AC Chromium pref-missing detail missing pref as_of: ${ac1DetTxt}`);
+
+    // AC (MOE missing): Detail shows '12月11日現在の環境省PDFによる' and historical PDF link (old_0001.pdf, NOT new_0002.pdf)
+    await r9Page.locator('#table tbody tr[data-key="moe:72"]').click();
+    await r9Page.waitForTimeout(250);
+    const ac2DetTxt = await r9Page.locator('#detail').innerText();
+    assert(ac2DetTxt.includes('12月11日現在の環境省PDFによる'), `AC Chromium moe-missing detail missing moe as_of: ${ac2DetTxt}`);
+    const pdfHrefs = await r9Page.locator('#detail a[href$=".pdf"]').evaluateAll(els => els.map(a => a.getAttribute('href')));
+    assert(pdfHrefs.includes('https://www.env.go.jp/content/old_0001.pdf'), `AC Chromium detail missing historical old_0001.pdf: ${JSON.stringify(pdfHrefs)}`);
+    assert(!pdfHrefs.includes('https://www.env.go.jp/content/new_0002.pdf'), `AC Chromium detail leaked latest new_0002.pdf: ${JSON.stringify(pdfHrefs)}`);
+
+    assert.deepStrictEqual(r9Errors, [], `REVIEW9 AB/AC fixture errors: ${r9Errors.join('; ')}`);
+    console.log('[PASS] Chromium REVIEW9 AB/AC fixture: per-source removal_confirmed + warnings-box + preserved pref_raw/as_of/historical PDF link verified');
+    await r9Ctx.close();
+
     console.log('=== ALL CHROMIUM VERIFICATION CHECKS PASSED ===');
   } finally {
     await browser.close();
@@ -552,6 +710,7 @@ const VIEWPORTS = [
     try { fs.unlinkSync(discFixture); } catch {}
     try { fs.unlinkSync(envWaterFixture); } catch {}
     try { fs.unlinkSync(missingFixture); } catch {}
+    try { fs.unlinkSync(review9Fixture); } catch {}
   }
 })().catch(err => {
   console.error('FAIL:', err);

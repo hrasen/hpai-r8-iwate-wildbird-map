@@ -1547,14 +1547,28 @@ function formatCaseTitle(d) {
   return `${d.municipality} ${d.species}${prefix}`;
 }
 
+function getSourceAsOfSuffix(d, source) {
+  if (!d || !d.missing_from_source) return '';
+  const sources = Array.isArray(d.missing_sources) ? d.missing_sources : [];
+  if (source === 'pref' && sources.includes('pref')) {
+    const lbl = String(d.pref_last_seen_label || '').trim();
+    return lbl ? `（${lbl}の県資料による）` : '（前回県資料による）';
+  }
+  if (source === 'moe' && sources.includes('moe')) {
+    const lbl = String(d.moe_last_seen_label || '').trim();
+    return lbl ? `（${lbl}の環境省PDFによる）` : '（前回環境省PDFによる）';
+  }
+  return '';
+}
+
 function formatRapidDetail(d) {
   const parts = [];
   if (d.moe_raw && d.moe_raw.rapid_test_result) {
     const dt = d.moe_raw.rapid_test_date_raw ? `（${d.moe_raw.rapid_test_date_raw}判明）` : '';
-    parts.push(`環境省公表: ${d.moe_raw.rapid_test_result}${dt}`);
+    parts.push(`環境省公表: ${d.moe_raw.rapid_test_result}${dt}${getSourceAsOfSuffix(d, 'moe')}`);
   }
   if (d.pref_raw) {
-    parts.push(`県公表: ${d.pref_raw.rapid_test_result || '未公表（空欄）'}`);
+    parts.push(`県公表: ${d.pref_raw.rapid_test_result || '未公表（空欄）'}${getSourceAsOfSuffix(d, 'pref')}`);
   }
   return parts.length ? parts.join(' ／ ') : '未公表';
 }
@@ -1566,10 +1580,10 @@ function formatGeneDetail(d) {
     const gp = d.moe_raw.gene_pathogenicity || '';
     const dt = d.moe_raw.gene_test_date_raw ? `（${d.moe_raw.gene_test_date_raw}）` : '';
     const moeStr = (gp && gp !== ha) ? `${ha} / ${gp}${dt}` : `${ha}${dt}`;
-    parts.push(`環境省公表: ${moeStr}`);
+    parts.push(`環境省公表: ${moeStr}${getSourceAsOfSuffix(d, 'moe')}`);
   }
   if (d.pref_raw) {
-    parts.push(`県公表: ${d.pref_raw.gene_test_result || '未公表（空欄）'}`);
+    parts.push(`県公表: ${d.pref_raw.gene_test_result || '未公表（空欄）'}${getSourceAsOfSuffix(d, 'pref')}`);
   }
   return parts.length ? parts.join(' ／ ') : '未公表';
 }
@@ -1577,10 +1591,10 @@ function formatGeneDetail(d) {
 function formatFinalDetail(d) {
   const parts = [];
   if (d.moe_raw) {
-    parts.push(`環境省公表: ${d.moe_raw.final_result || '未公表'}`);
+    parts.push(`環境省公表: ${d.moe_raw.final_result || '未公表'}${getSourceAsOfSuffix(d, 'moe')}`);
   }
   if (d.pref_raw) {
-    parts.push(`県公表: ${d.pref_raw.pathogenicity_result || '未公表（空欄）'}`);
+    parts.push(`県公表: ${d.pref_raw.pathogenicity_result || '未公表（空欄）'}${getSourceAsOfSuffix(d, 'pref')}`);
   }
   return parts.length ? parts.join(' ／ ') : '未公表';
 }
@@ -1607,20 +1621,55 @@ function getMissingStatusInfo(d) {
   if (!d.missing_from_source) return null;
   const sources = Array.isArray(d.missing_sources) ? d.missing_sources : [];
   const scope = d.missing_scope || (sources.length === 1 ? sources[0] : 'all');
-  const confirmedText = String(d.removal_confirmed || '').trim();
-  if (confirmedText) {
-    const label = sources.includes('moe')
-      ? '公表資料から削除済み（確認済み）'
-      : '県表から削除済み（確認済み）';
-    return { confirmed: true, label, detail: confirmedText };
+  const prefMissing = sources.includes('pref') || (!sources.length && (scope === 'pref' || scope === 'all'));
+  const moeMissing = sources.includes('moe') || (!sources.length && (scope === 'moe' || scope === 'all'));
+  const bySrc = d.removal_confirmed_by_source && typeof d.removal_confirmed_by_source === 'object'
+    ? d.removal_confirmed_by_source
+    : null;
+  const legacyConfirmed = String(d.removal_confirmed || '').trim();
+  const prefConfirmed = bySrc
+    ? String(bySrc.pref || '').trim()
+    : (prefMissing && !moeMissing ? legacyConfirmed : (prefMissing && moeMissing ? legacyConfirmed : ''));
+  const moeConfirmed = bySrc
+    ? String(bySrc.moe || '').trim()
+    : (moeMissing ? legacyConfirmed : '');
+
+  if (prefMissing && moeMissing) {
+    if (prefConfirmed && moeConfirmed) {
+      const detail = prefConfirmed === moeConfirmed
+        ? prefConfirmed
+        : `県: ${prefConfirmed} ／ 環境省: ${moeConfirmed}`;
+      return { confirmed: true, label: '県表・環境省公表資料から削除済み（確認済み）', detail };
+    }
+    if (prefConfirmed && !moeConfirmed) {
+      return {
+        confirmed: false,
+        label: '県表から削除済み（確認済み）／環境省の資料に見当たらない（要確認）',
+        detail: prefConfirmed,
+      };
+    }
+    if (!prefConfirmed && moeConfirmed) {
+      return {
+        confirmed: false,
+        label: '県資料に見当たらない（要確認）／環境省公表資料から削除済み（確認済み）',
+        detail: moeConfirmed,
+      };
+    }
+    return { confirmed: false, label: '前回まで公表／今回の資料に見当たらない（要確認）', detail: '' };
   }
-  let label = '前回まで公表／今回の資料に見当たらない（要確認）';
-  if (scope === 'pref') {
-    label = '前回まで県公表／今回の県資料に見当たらない（要確認）';
-  } else if (scope === 'moe') {
-    label = '前回まで環境省公表／今回の環境省資料に見当たらない（要確認）';
+  if (prefMissing) {
+    if (prefConfirmed) {
+      return { confirmed: true, label: '県表から削除済み（確認済み）', detail: prefConfirmed };
+    }
+    return { confirmed: false, label: '前回まで県公表／今回の県資料に見当たらない（要確認）', detail: '' };
   }
-  return { confirmed: false, label, detail: '' };
+  if (moeMissing) {
+    if (moeConfirmed) {
+      return { confirmed: true, label: '環境省公表資料から削除済み（確認済み）', detail: moeConfirmed };
+    }
+    return { confirmed: false, label: '前回まで環境省公表／今回の環境省資料に見当たらない（要確認）', detail: '' };
+  }
+  return { confirmed: false, label: '前回まで公表／今回の資料に見当たらない（要確認）', detail: '' };
 }
 
 function renderRemovedHtml(d) {
@@ -1629,7 +1678,8 @@ function renderRemovedHtml(d) {
     if (info.confirmed) {
       return `<div class="removed-note"><b>${escHtml(info.label)}</b><div>${escHtml(info.detail)}</div></div>`;
     }
-    return `<div class="missing-note"><b>${escHtml(info.label)}</b><div>前回の公表値をそのまま保持しています。一次資料の更新状況を確認してください。</div></div>`;
+    const detailLine = info.detail ? `<div>確認済みメモ: ${escHtml(info.detail)}</div>` : '';
+    return `<div class="missing-note"><b>${escHtml(info.label)}</b>${detailLine}<div>前回の公表値をそのまま保持しています。一次資料の更新状況を確認してください。</div></div>`;
   }
   if (!d.pref_removed) return '';
   const oldNo = d.pref_no ? `（旧 県No.${escHtml(d.pref_no)}）` : '';
@@ -1676,10 +1726,15 @@ function buildCasePopupHtml(d) {
   const rareText = formatRareSpecies(d);
   const countLabel = formatPositiveCountLabel(d);
   const countText = formatPositiveCountValue(d);
+  const missSrcs = d.missing_from_source && Array.isArray(d.missing_sources) ? d.missing_sources : [];
+  const prefLinkLabel = (missSrcs.includes('pref') && d.pref_last_seen_label)
+    ? `岩手県ページ（${d.pref_last_seen_label}時点）` : '岩手県ページ';
+  const moeLinkLabel = (missSrcs.includes('moe') && d.moe_last_seen_label)
+    ? `環境省PDF（${d.moe_last_seen_label}）` : '環境省PDF';
   const prefLink = d.source_urls && d.source_urls.pref
-    ? `<a href="${escHtml(d.source_urls.pref)}" target="_blank" rel="noopener">岩手県ページ</a>` : '';
+    ? `<a href="${escHtml(d.source_urls.pref)}" target="_blank" rel="noopener">${escHtml(prefLinkLabel)}</a>` : '';
   const moeLink = d.source_urls && d.source_urls.moe_pdf
-    ? `<a href="${escHtml(d.source_urls.moe_pdf)}" target="_blank" rel="noopener">環境省PDF</a>` : '';
+    ? `<a href="${escHtml(d.source_urls.moe_pdf)}" target="_blank" rel="noopener">${escHtml(moeLinkLabel)}</a>` : '';
 
   return `<div class="popup">
     <div class="popup-title">${escHtml(formatCaseTitle(d))} ${statusBadgeHtml(d.status, d.status_label)}</div>
@@ -1705,6 +1760,11 @@ function showDetail(d) {
   const prefUrl = (d.source_urls && d.source_urls.pref) || '';
   const moePdfUrl = (d.source_urls && d.source_urls.moe_pdf) || '';
   const moeIdxUrl = (d.source_urls && d.source_urls.moe_index) || '';
+  const missSrcs = d.missing_from_source && Array.isArray(d.missing_sources) ? d.missing_sources : [];
+  const prefDetailLabel = (missSrcs.includes('pref') && d.pref_last_seen_label)
+    ? `岩手県 検出状況（${d.pref_last_seen_label}時点）` : '岩手県 検出状況';
+  const moeDetailLabel = (missSrcs.includes('moe') && d.moe_last_seen_label)
+    ? `環境省 発生状況PDF（${d.moe_last_seen_label}の環境省PDF）` : '環境省 発生状況PDF';
   const muniDiffNote = (d.discrepancies && d.discrepancies.municipality)
     ? `<span class="sub-note">県公表: ${escHtml(d.discrepancies.municipality.pref)} ／ 環境省公表: ${escHtml(d.discrepancies.municipality.moe)}</span>`
     : '';
@@ -1723,8 +1783,8 @@ function showDetail(d) {
       <dt>病原性・最終判定</dt><dd>${escHtml(formatFinalDetail(d))}</dd>
       <dt>監視重点区域</dt><dd>${escHtml(formatZoneDetail(d))}<span class="sub-note">※回収地点非公表のため半径10kmの円は地図上に描画していません</span></dd>
       <dt>出典リンク</dt><dd>
-        ${prefUrl ? `<a href="${escHtml(prefUrl)}" target="_blank" rel="noopener">岩手県 検出状況</a>` : ''}
-        ${moePdfUrl ? `<a href="${escHtml(moePdfUrl)}" target="_blank" rel="noopener">環境省 発生状況PDF</a>` : ''}
+        ${prefUrl ? `<a href="${escHtml(prefUrl)}" target="_blank" rel="noopener">${escHtml(prefDetailLabel)}</a>` : ''}
+        ${moePdfUrl ? `<a href="${escHtml(moePdfUrl)}" target="_blank" rel="noopener">${escHtml(moeDetailLabel)}</a>` : ''}
         ${moeIdxUrl ? `<a href="${escHtml(moeIdxUrl)}" target="_blank" rel="noopener">環境省 鳥インフルページ</a>` : ''}
       </dd>
     </dl>
@@ -1807,7 +1867,7 @@ function renderTable() {
     const missingSub = missingInfo
       ? (missingInfo.confirmed
         ? `<span class="confirmed-removed-badge">${escHtml(missingInfo.label)}</span><span class="sub-note">${escHtml(missingInfo.detail)}</span>`
-        : `<span class="missing-badge">${escHtml(missingInfo.label)}</span>`)
+        : `<span class="missing-badge">${escHtml(missingInfo.label)}</span>${missingInfo.detail ? `<span class="sub-note">確認済みメモ: ${escHtml(missingInfo.detail)}</span>` : ''}`)
       : '';
     return `<tr data-key="${escHtml(d.key)}">
       <td>${escHtml(d.collection_date_display)}</td>
