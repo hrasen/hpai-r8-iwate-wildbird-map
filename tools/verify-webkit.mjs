@@ -115,9 +115,63 @@ function buildEnvWaterFixture() {
   return { tmpFile, birdKey: birdCase.key };
 }
 
+function buildMissingStatusFixture() {
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  const jsonData = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+  const baseCase = jsonData.cases[0];
+  const missingAllCase = {
+    ...baseCase,
+    key: 'moe:60',
+    status: 'confirmed',
+    status_label: '高病原性確定',
+    moe_case_no: 60,
+    moe_case_no_raw: '60例目',
+    moe_pref_case_no: 1,
+    moe_pref_case_no_raw: '1例目',
+    pref_no: '1',
+    pref_listed: false,
+    pref_removed: false,
+    missing_from_source: true,
+    missing_sources: ['pref', 'moe'],
+    missing_scope: 'all',
+    removal_confirmed: '',
+    discrepancies: {},
+  };
+  const confirmedRemovedCase = {
+    ...baseCase,
+    key: 'pref:3',
+    status: 'pending',
+    status_label: '検査中・疑い',
+    municipality: '一関市',
+    municipality_code: '03209',
+    species: 'マガモ',
+    moe_case_no: null,
+    moe_case_no_raw: '',
+    moe_pref_case_no: null,
+    moe_pref_case_no_raw: '',
+    pref_no: '3',
+    pref_listed: false,
+    pref_removed: true,
+    missing_from_source: true,
+    missing_sources: ['pref'],
+    missing_scope: 'all',
+    removal_confirmed: '陰性のため県表から削除（2026-12-15 確認）',
+    discrepancies: {},
+  };
+  const dataJs = 'const DATA = ' + JSON.stringify([missingAllCase, confirmedRemovedCase]).replace(/<\//g, '<\\/') + ';';
+  const missHtml = html.replace(
+    /\/\* DATA_START \*\/[\s\S]*?\/\* DATA_END \*\//,
+    `/* DATA_START */\n${dataJs}\n/* DATA_END */`
+  );
+  const tmpFile = path.join(os.tmpdir(), `iwate-webkit-missing-${Date.now()}.html`);
+  fs.writeFileSync(tmpFile, missHtml, 'utf8');
+  return tmpFile;
+}
+
 const browser = await webkit.launch();
 const multiFixture = buildMultiCaseFixture();
 const envWaterFixture = buildEnvWaterFixture();
+const missingFixture = buildMissingStatusFixture();
 let pass = 0;
 let fail = 0;
 
@@ -339,10 +393,55 @@ try {
     }
     await ctx.close();
   }
+
+  // REVIEW8 Principles 2 & 3: Missing-from-source & removal_confirmed DOM verification on WebKit
+  {
+    const ctx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    const page = await ctx.newPage();
+    const problems = [];
+    page.on('pageerror', e => problems.push('pageerror: ' + e.message));
+    page.on('console', m => { if (m.type() === 'error') problems.push('console: ' + m.text()); });
+
+    await page.goto(pathToFileURL(missingFixture).href, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.querySelectorAll('#map svg path.leaflet-interactive').length === 33);
+    await page.waitForTimeout(400);
+
+    for (const [key, expectedLabel, expectedDetail] of [
+      ['moe:60', '前回まで公表／今回の資料に見当たらない（要確認）', null],
+      ['pref:3', '県表から削除済み（確認済み）', '陰性のため県表から削除（2026-12-15 確認）'],
+    ]) {
+      const rowTxt = await page.locator(`#table tbody tr[data-key="${key}"]`).innerText();
+      if (!rowTxt.includes(expectedLabel)) problems.push(`一覧(${key})に'${expectedLabel}'なし`);
+      if (expectedDetail && !rowTxt.includes(expectedDetail)) problems.push(`一覧(${key})に確認本文なし`);
+
+      await page.locator(`#table tbody tr[data-key="${key}"]`).click();
+      await page.waitForTimeout(300);
+      const popTxt = await page.locator('#map .leaflet-popup .leaflet-popup-content-wrapper').innerText().catch(() => '');
+      const detTxt = await page.locator('#detail').innerText().catch(() => '');
+      for (const [area, txt] of [['ポップアップ', popTxt], ['詳細欄', detTxt]]) {
+        if (!txt.includes(expectedLabel)) problems.push(`${area}(${key})に'${expectedLabel}'なし`);
+        if (expectedDetail && !txt.includes(expectedDetail)) problems.push(`${area}(${key})に確認本文なし`);
+      }
+    }
+
+    if (problems.length) {
+      fail++;
+      console.error(`FAIL [WebKit REVIEW8 missing/confirmed]: ${problems.join(' / ')}`);
+    } else {
+      pass++;
+      console.log('[PASS] WebKit REVIEW8 missing/confirmed: missing_from_source and removal_confirmed render in table, popup, and detail');
+    }
+    await ctx.close();
+  }
 } finally {
   await browser.close();
   try { fs.unlinkSync(multiFixture); } catch {}
   try { fs.unlinkSync(envWaterFixture.tmpFile); } catch {}
+  try { fs.unlinkSync(missingFixture); } catch {}
 }
 
 console.log(`[WebKit Summary] ${pass} PASS / ${fail} FAIL`);

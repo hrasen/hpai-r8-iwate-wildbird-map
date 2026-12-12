@@ -179,6 +179,79 @@ function buildEnvWaterFixture() {
   return tmpFile;
 }
 
+// Build a synthetic fixture for missing_from_source (unconfirmed all / partial pref) and removal_confirmed (Principles 2 & 3)
+function buildMissingStatusFixture() {
+  const baseCase = jsonData.cases[0];
+  const missingAllCase = {
+    ...baseCase,
+    key: 'moe:60',
+    status: 'confirmed',
+    status_label: '高病原性確定',
+    moe_case_no: 60,
+    moe_case_no_raw: '60例目',
+    moe_pref_case_no: 1,
+    moe_pref_case_no_raw: '1例目',
+    pref_no: '1',
+    pref_listed: false,
+    pref_removed: false,
+    missing_from_source: true,
+    missing_sources: ['pref', 'moe'],
+    missing_scope: 'all',
+    removal_confirmed: '',
+    discrepancies: {},
+  };
+  const missingPrefCase = {
+    ...baseCase,
+    key: 'moe:61',
+    status: 'confirmed',
+    status_label: '高病原性確定',
+    municipality: '滝沢市',
+    municipality_code: '03216',
+    species: 'ハシブトガラス',
+    moe_case_no: 61,
+    moe_case_no_raw: '61例目',
+    moe_pref_case_no: 2,
+    moe_pref_case_no_raw: '2例目',
+    pref_no: '2',
+    pref_listed: false,
+    pref_removed: false,
+    missing_from_source: true,
+    missing_sources: ['pref'],
+    missing_scope: 'pref',
+    removal_confirmed: '',
+    discrepancies: {},
+  };
+  const confirmedRemovedCase = {
+    ...baseCase,
+    key: 'pref:3',
+    status: 'pending',
+    status_label: '検査中・疑い',
+    municipality: '一関市',
+    municipality_code: '03209',
+    species: 'マガモ',
+    moe_case_no: null,
+    moe_case_no_raw: '',
+    moe_pref_case_no: null,
+    moe_pref_case_no_raw: '',
+    pref_no: '3',
+    pref_listed: false,
+    pref_removed: true,
+    missing_from_source: true,
+    missing_sources: ['pref'],
+    missing_scope: 'all',
+    removal_confirmed: '陰性のため県表から削除（2026-12-15 確認）',
+    discrepancies: {},
+  };
+  const dataJs = 'const DATA = ' + JSON.stringify([missingAllCase, missingPrefCase, confirmedRemovedCase]).replace(/<\//g, '<\\/') + ';';
+  const fixtureHtml = html.replace(
+    /\/\* DATA_START \*\/[\s\S]*?\/\* DATA_END \*\//,
+    `/* DATA_START */\n${dataJs}\n/* DATA_END */`
+  );
+  const tmpFile = path.join(os.tmpdir(), `iwate-missing-fixture-${Date.now()}.html`);
+  fs.writeFileSync(tmpFile, fixtureHtml, 'utf8');
+  return tmpFile;
+}
+
 const VIEWPORTS = [
   { name: 'pc-1280x800', w: 1280, h: 800, touch: false },
   { name: 'ipad-portrait', w: 820, h: 1180, touch: true },
@@ -196,6 +269,7 @@ const VIEWPORTS = [
   const multiFixture = buildMultiCaseFixture();
   const discFixture = buildDiscrepancyFixture();
   const envWaterFixture = buildEnvWaterFixture();
+  const missingFixture = buildMissingStatusFixture();
 
   try {
     const targetUrl = pathToFileURL(htmlPath).href;
@@ -437,12 +511,47 @@ const VIEWPORTS = [
     console.log('[PASS] Chromium REVIEW7 W fixture: Takizawa env water shows 検体数・検出数 / 6検体（うち1検体で検出） (no 1羽/陽性羽数); Morioka shows 陽性羽数 / 1羽');
     await envCtx.close();
 
+    // REVIEW8 Principles 2 & 3: Missing-from-source & removal_confirmed DOM rendering test
+    const missCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false });
+    const missPage = await missCtx.newPage();
+    const missErrors = [];
+    missPage.on('pageerror', e => missErrors.push(e.message));
+    missPage.on('console', m => { if (m.type() === 'error') missErrors.push(m.text()); });
+
+    await missPage.goto(pathToFileURL(missingFixture).href, { waitUntil: 'domcontentloaded' });
+    await missPage.waitForFunction(() => document.querySelectorAll('#map svg path.leaflet-interactive').length === 33);
+    await missPage.waitForTimeout(300);
+
+    for (const [key, expectedLabel, expectedDetail] of [
+      ['moe:60', '前回まで公表／今回の資料に見当たらない（要確認）', null],
+      ['moe:61', '前回まで県公表／今回の県資料に見当たらない（要確認）', null],
+      ['pref:3', '県表から削除済み（確認済み）', '陰性のため県表から削除（2026-12-15 確認）'],
+    ]) {
+      const rowTxt = await missPage.locator(`#table tbody tr[data-key="${key}"]`).innerText();
+      assert(rowTxt.includes(expectedLabel), `Missing fixture table(${key}) missing '${expectedLabel}': ${rowTxt}`);
+      if (expectedDetail) assert(rowTxt.includes(expectedDetail), `Missing fixture table(${key}) missing detail: ${rowTxt}`);
+
+      await missPage.locator(`#table tbody tr[data-key="${key}"]`).click();
+      await missPage.waitForTimeout(250);
+      const popTxt = await missPage.locator('#map .leaflet-popup .leaflet-popup-content-wrapper').innerText();
+      const detTxt = await missPage.locator('#detail').innerText();
+      for (const [area, txt] of [['popup', popTxt], ['detail', detTxt]]) {
+        assert(txt.includes(expectedLabel), `Missing fixture ${area}(${key}) missing '${expectedLabel}': ${txt}`);
+        if (expectedDetail) assert(txt.includes(expectedDetail), `Missing fixture ${area}(${key}) missing detail: ${txt}`);
+      }
+    }
+
+    assert.deepStrictEqual(missErrors, [], `Missing status fixture errors: ${missErrors.join('; ')}`);
+    console.log('[PASS] Chromium REVIEW8 fixture: missing_from_source (all & pref) and removal_confirmed render in table, popup, and detail');
+    await missCtx.close();
+
     console.log('=== ALL CHROMIUM VERIFICATION CHECKS PASSED ===');
   } finally {
     await browser.close();
     try { fs.unlinkSync(multiFixture); } catch {}
     try { fs.unlinkSync(discFixture); } catch {}
     try { fs.unlinkSync(envWaterFixture); } catch {}
+    try { fs.unlinkSync(missingFixture); } catch {}
   }
 })().catch(err => {
   console.error('FAIL:', err);

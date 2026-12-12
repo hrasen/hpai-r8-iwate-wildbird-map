@@ -879,6 +879,39 @@ svg.leaflet-image-layer.leaflet-interactive path {
     border: 1px solid #94a3b8;
     font-size: 12px;
     color: #334155;
+    line-height: 1.5;
+  }
+  .missing-note {
+    margin-top: 8px;
+    padding: 7px 9px;
+    border-radius: 6px;
+    background: #fffbeb;
+    border: 1px solid #f59e0b;
+    font-size: 12px;
+    color: #92400e;
+    line-height: 1.5;
+  }
+  .missing-badge {
+    display: inline-block;
+    margin-top: 3px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 700;
+    background: #fef3c7;
+    color: #92400e;
+    border: 1px solid #f59e0b;
+  }
+  .confirmed-removed-badge {
+    display: inline-block;
+    margin-top: 3px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 700;
+    background: #e2e8f0;
+    color: #334155;
+    border: 1px solid #94a3b8;
   }
   .manual-box {
     margin-top: 8px;
@@ -1570,7 +1603,34 @@ function renderDiscrepanciesHtml(d) {
   return `<div class="discrepancy-box"><b>県公表・環境省公表の差異</b><ul>${items}</ul></div>`;
 }
 
+function getMissingStatusInfo(d) {
+  if (!d.missing_from_source) return null;
+  const sources = Array.isArray(d.missing_sources) ? d.missing_sources : [];
+  const scope = d.missing_scope || (sources.length === 1 ? sources[0] : 'all');
+  const confirmedText = String(d.removal_confirmed || '').trim();
+  if (confirmedText) {
+    const label = sources.includes('moe')
+      ? '公表資料から削除済み（確認済み）'
+      : '県表から削除済み（確認済み）';
+    return { confirmed: true, label, detail: confirmedText };
+  }
+  let label = '前回まで公表／今回の資料に見当たらない（要確認）';
+  if (scope === 'pref') {
+    label = '前回まで県公表／今回の県資料に見当たらない（要確認）';
+  } else if (scope === 'moe') {
+    label = '前回まで環境省公表／今回の環境省資料に見当たらない（要確認）';
+  }
+  return { confirmed: false, label, detail: '' };
+}
+
 function renderRemovedHtml(d) {
+  const info = getMissingStatusInfo(d);
+  if (info) {
+    if (info.confirmed) {
+      return `<div class="removed-note"><b>${escHtml(info.label)}</b><div>${escHtml(info.detail)}</div></div>`;
+    }
+    return `<div class="missing-note"><b>${escHtml(info.label)}</b><div>前回の公表値をそのまま保持しています。一次資料の更新状況を確認してください。</div></div>`;
+  }
   if (!d.pref_removed) return '';
   const oldNo = d.pref_no ? `（旧 県No.${escHtml(d.pref_no)}）` : '';
   return `<div class="removed-note">※陰性・判定不能等により岩手県の一覧表から削除されました${oldNo}。本サイトでは環境省の公表表を正として記録を保持しています。</div>`;
@@ -1743,11 +1803,17 @@ function renderTable() {
     const muniSub = (d.discrepancies && d.discrepancies.municipality)
       ? `<span class="sub-note">県公表: ${escHtml(d.discrepancies.municipality.pref)} / 環境省公表: ${escHtml(d.discrepancies.municipality.moe)}</span>`
       : '';
+    const missingInfo = getMissingStatusInfo(d);
+    const missingSub = missingInfo
+      ? (missingInfo.confirmed
+        ? `<span class="confirmed-removed-badge">${escHtml(missingInfo.label)}</span><span class="sub-note">${escHtml(missingInfo.detail)}</span>`
+        : `<span class="missing-badge">${escHtml(missingInfo.label)}</span>`)
+      : '';
     return `<tr data-key="${escHtml(d.key)}">
       <td>${escHtml(d.collection_date_display)}</td>
       <td>${escHtml(d.municipality)}${muniSub}</td>
       <td>${escHtml(d.species)}${countSub}</td>
-      <td>${statusBadgeHtml(d.status, d.status_label)}</td>
+      <td>${statusBadgeHtml(d.status, d.status_label)}${missingSub}</td>
       <td class="col-hide-mobile">${escHtml(summaryResult)}</td>
     </tr>`;
   }).join('');

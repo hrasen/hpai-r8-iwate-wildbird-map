@@ -387,9 +387,14 @@ def test_4_promotion_to_confirmed(tmp: Path) -> None:
 
 
 def test_5_negative_and_pref_removed(tmp: Path) -> None:
-    """(5) Negative transition & Pref table removal:
-    5a: Unnumbered MOE negative ('－'/'－') after Pref removal -> kept as MOE negative without copying old pref_no/pref_removed.
-    5b: Numbered MOE case (県内1例目) turning negative & removed from Pref -> matched by official no, pref_removed=True & pref_no='1'.
+    """(5) Negative transition & Pref table removal (Principles 1-4):
+    5a: Pref No.1 + unnumbered MOE -> Pref empty + unnumbered MOE negative ('－'/'－'):
+        vanished Pref No.1 is preserved with previous values + missing_from_source + '要確認',
+        and unnumbered MOE negative row is shown separately without pref_no/pref_removed;
+        adding removal_confirmed clears '要確認'.
+    5b: Numbered MOE case (domestic #60 / pref #1) + Pref No.1 -> Pref empty + MOE ('－' / pref #1, negative):
+        latest MOE negative & lift values are reflected, vanished pref_no='1' & moe_case_no=60 preserved with '要確認';
+        adding removal_confirmed marks pref_removed=True and clears '要確認'.
     """
     # 5a: Unnumbered MOE negative row ('－'/'－')
     w_a = tmp / "t5a"
@@ -434,15 +439,42 @@ def test_5_negative_and_pref_removed(tmp: Path) -> None:
             work_dir=w_a, pref_html_path=pref_path_a, moe_pdf_path=dummy_pdf_a, moe_as_of_override="12月13日現在"
         )
     cases_a = res_a["cases"]
-    assert len(cases_a) == 1
-    ca = cases_a[0]
-    assert ca["status"] == common.STATUS_NEGATIVE
-    assert ca["pref_listed"] is False
-    assert ca["pref_removed"] is False
-    assert ca["pref_no"] == ""
-    assert ca["zone_lifted_date"] == "2026-12-13"
-    assert ca["zone_lifted_status"] == "解除"
-    assert ca["zone_lifted_display"] == "12月13日解除"
+    assert len(cases_a) == 2, f"5a: Expected 2 cases (carried pref:1 + separate MOE negative), got {len(cases_a)}"
+    by_key_a = {c["key"]: c for c in cases_a}
+    c_pref_a = by_key_a["pref:1"]
+    assert c_pref_a["status"] == common.STATUS_PENDING
+    assert c_pref_a["missing_from_source"] is True
+    assert c_pref_a["missing_scope"] == "all"
+    assert c_pref_a["removal_confirmed"] == ""
+    c_neg_a = [c for c in cases_a if c["key"] != "pref:1"][0]
+    assert c_neg_a["status"] == common.STATUS_NEGATIVE
+    assert c_neg_a["pref_listed"] is False
+    assert c_neg_a["pref_removed"] is False
+    assert c_neg_a["pref_no"] == ""
+    assert c_neg_a["missing_from_source"] is False
+    assert c_neg_a["zone_lifted_date"] == "2026-12-13"
+    assert c_neg_a["zone_lifted_status"] == "解除"
+    assert c_neg_a["zone_lifted_display"] == "12月13日解除"
+    assert any("要確認" in msg and "県No.1" in msg for msg in res_a["meta"]["warnings"])
+
+    # Confirm removal of pref:1 via manual_overrides.json -> clears warnings
+    (w_a / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
+        json.dumps(
+            {"cases": {"pref:1": {"removal_confirmed": "陰性のため県表から削除（2026-12-13 確認）"}}},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf_a):
+        res_a2 = iwate_monitor.run_monitor(
+            work_dir=w_a, pref_html_path=pref_path_a, moe_pdf_path=dummy_pdf_a, moe_as_of_override="12月13日現在"
+        )
+    assert len(res_a2["cases"]) == 2
+    c_pref_a2 = [c for c in res_a2["cases"] if c["key"] == "pref:1"][0]
+    assert c_pref_a2["removal_confirmed"] == "陰性のため県表から削除（2026-12-13 確認）"
+    assert c_pref_a2["pref_removed"] is True
+    assert res_a2["meta"]["warnings"] == [], f"5a confirmed: Unexpected warnings: {res_a2['meta']['warnings']}"
 
     # 5b: Numbered MOE case (県内1例目) turning negative & removed from Pref
     w_b = tmp / "t5b"
@@ -501,11 +533,31 @@ def test_5_negative_and_pref_removed(tmp: Path) -> None:
     cb = cases_b[0]
     assert cb["status"] == common.STATUS_NEGATIVE
     assert cb["pref_listed"] is False
-    assert cb["pref_removed"] is True
     assert cb["pref_no"] == "1"
+    assert cb["missing_from_source"] is True
+    assert "pref" in cb["missing_sources"]
     assert cb["zone_lifted_date"] == "2026-12-15"
     assert cb["zone_lifted_status"] == "解除"
-    print("[PASS] (5) Negative transition & Pref table removal verified (5a unnumbered no carryover, 5b numbered pref_removed=True)")
+    assert any("要確認" in msg for msg in res_b["meta"]["warnings"])
+
+    # Confirm removal on pref:1 -> marks pref_removed=True and clears warnings
+    (w_b / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
+        json.dumps(
+            {"cases": {"pref:1": {"removal_confirmed": "陰性化のため県表から削除（2026-12-15 確認）"}}},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf_b2):
+        res_b2 = iwate_monitor.run_monitor(
+            work_dir=w_b, pref_html_path=pref_b2, moe_pdf_path=dummy_pdf_b, moe_as_of_override="12月15日現在"
+        )
+    cb2 = res_b2["cases"][0]
+    assert cb2["pref_removed"] is True
+    assert cb2["removal_confirmed"] == "陰性化のため県表から削除（2026-12-15 確認）"
+    assert res_b2["meta"]["warnings"] == [], f"5b confirmed: Unexpected warnings: {res_b2['meta']['warnings']}"
+    print("[PASS] (5) Negative transition & Pref removal verified (5a separate + preserved pref:1, 5b numbered MOE updated + removal_confirmed)")
 
 
 def test_6_discrepancies(tmp: Path) -> None:
@@ -651,7 +703,7 @@ def test_8_failsafes(tmp: Path) -> None:
     assert rc != 0
     assert snapshot_bytes(w) == before
 
-    # 8f: Disappearance of existing confirmed case (PDF has national rows, but Iwate #60 vanished)
+    # 8f: Disappearance of existing confirmed case (Principle 2): exits 0, preserves previous values + '要確認', no dup on re-run
     mock_missing = make_mock_pdf_from_rows(
         [
             ["1例⽬", "11/2", "秋⽥県", "1例⽬", "由利本荘市", "死亡野⿃", "ハシブトガラス", "ー", "2", "ー", "ー", "H5亜型", "H5亜型⾼病原性", "11/6", "H5N1亜型⾼病原性", "11/6", "12/12予定"],
@@ -659,12 +711,19 @@ def test_8_failsafes(tmp: Path) -> None:
     )
     pref_empty = w / "pref_empty.html"
     pref_empty.write_text(make_pref_html("令和8年12月15日", ""), encoding="utf-8")
-    with patch("iwate_parse.pdfplumber.open", return_value=mock_missing):
-        rc = iwate_monitor.main(
-            ["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)]
-        )
-        assert rc != 0
-        assert snapshot_bytes(w) == before
+    for _ in range(2):
+        with patch("iwate_parse.pdfplumber.open", return_value=mock_missing):
+            rc = iwate_monitor.main(
+                ["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)]
+            )
+            assert rc == 0, "8f: Expected exit 0 (preserve vanished confirmed case with '要確認')"
+            doc_f = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+            assert len(doc_f["cases"]) == 1, f"8f: Expected 1 preserved case (no dup), got {len(doc_f['cases'])}"
+            cf = doc_f["cases"][0]
+            assert cf["status"] == common.STATUS_CONFIRMED
+            assert cf["moe_case_no"] == 60 and cf["pref_no"] == "1"
+            assert cf["missing_from_source"] is True and cf["missing_scope"] == "all"
+            assert any("要確認" in msg and "国内60例目" in msg for msg in doc_f["meta"]["warnings"])
 
     # 8g: Real primary PDF page 4 Morioka row with ONLY species cell emptied -> non-zero & outputs unchanged
     import pdfplumber as real_pdfplumber
@@ -718,7 +777,7 @@ def test_8_failsafes(tmp: Path) -> None:
         assert rc != 0, "Expected non-zero exit when Iwate species cell is empty in MOE PDF"
         assert snapshot_bytes(w_p) == before_p, "Outputs modified after empty species cell failure"
 
-    # 8h: source_presence regression both -> pref (count stays 1, MOE Iwate row dropped) -> non-zero & outputs unchanged
+    # 8h: Unnumbered MOE Iwate row dropped while Pref No.1 remains (Principle 5): exits 0 + '要確認' warning
     mock_no_iwate = make_mock_pdf_from_rows(
         [
             ["1例⽬", "11/2", "秋⽥県", "1例⽬", "由利本荘市", "死亡野⿃", "ハシブトガラス", "ー", "2", "ー", "ー", "H5亜型", "H5亜型⾼病原性", "11/6", "H5N1亜型⾼病原性", "11/6", "12/12予定"],
@@ -735,10 +794,14 @@ def test_8_failsafes(tmp: Path) -> None:
                 str(dummy_pdf),
             ]
         )
-        assert rc != 0, "Expected non-zero exit when source_presence regresses both -> pref"
-        assert snapshot_bytes(w_p) == before_p, "Outputs modified after both -> pref regression"
+        assert rc == 0, "8h: Expected exit 0 with '要確認' warning when unnumbered MOE row count decreases"
+        doc_h = json.loads((w_p / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+        assert len(doc_h["cases"]) == 1 and doc_h["cases"][0]["pref_no"] == "1"
+        assert any("要確認" in msg and "無番号行" in msg for msg in doc_h["meta"]["warnings"]), (
+            f"8h: Missing unnumbered decrease warning: {doc_h['meta']['warnings']}"
+        )
 
-    print("[PASS] (8) All 8 fail-safe scenarios (incl. empty species & both->pref regression) exited non-zero and kept outputs byte-identical")
+    print("[PASS] (8) Fetch/format fail-safes (8a-8e, 8g) exited non-zero byte-identically; disappearance/decrease (8f, 8h) preserved & warned with exit 0")
 
 
 def test_9_checked_at_only_update(tmp: Path) -> None:
@@ -1565,7 +1628,8 @@ def test_19_review4_g_held_merge_resolution(tmp: Path) -> None:
     assert [c["key"] for c in r2["cases"]] == ["moe:60", "moe:61"]
     assert r2["meta"]["warnings"] == []
 
-    # Control: if 1 MOE row actually vanishes from Stage 1 (4 -> 1 MOE row), CLI must exit non-zero & keep bytes identical
+    # Control (Principle 5): if 1 unnumbered MOE row vanishes from Stage 1 (2 -> 1 promoted, 0 unnumbered),
+    # CLI exits 0, updates the promoted case, and emits '要確認' for unnumbered MOE row decrease
     w_drop = tmp / "t19_drop"
     w_drop.mkdir()
     pref_p_d = w_drop / "pref.html"
@@ -1576,14 +1640,17 @@ def test_19_review4_g_held_merge_resolution(tmp: Path) -> None:
         iwate_monitor.run_monitor(
             work_dir=w_drop, pref_html_path=pref_p_d, moe_pdf_path=dummy_pdf_d, moe_as_of_override="12月11日現在"
         )
-    before_drop = snapshot_bytes(w_drop)
     with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([row_60])):
         rc = iwate_monitor.main(
             ["--work-dir", str(w_drop), "--pref-html", str(pref_p_d), "--moe-pdf", str(dummy_pdf_d)]
         )
-    assert rc != 0, "G control: Expected non-zero exit when an MOE row actually vanished"
-    assert snapshot_bytes(w_drop) == before_drop
-    print("[PASS] (19) REVIEW4 G: 4 held cases resolved to 2 confirmed 'both' cases cleanly, while real MOE row loss still fails safe")
+    assert rc == 0, "G control: Expected exit 0 with '要確認' warning on unnumbered MOE row decrease"
+    doc_drop = json.loads((w_drop / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc_drop["cases"]) == 2
+    assert any("要確認" in msg and "無番号行" in msg for msg in doc_drop["meta"]["warnings"]), (
+        f"G control: Missing unnumbered decrease warning: {doc_drop['meta']['warnings']}"
+    )
+    print("[PASS] (19) REVIEW4 G: 4 held cases resolved to 2 confirmed 'both' cases cleanly; unnumbered MOE decrease warned with exit 0")
 
 
 def test_20_review4_h_stateless_warning_persistence(tmp: Path) -> None:
@@ -1904,7 +1971,7 @@ def test_24_review5_l_unnumbered_no_pref_carryover(tmp: Path) -> None:
     assert r1["cases"][0]["pref_no"] == "1"
     assert r1["cases"][0]["manual"] is not None and r1["cases"][0]["manual"]["note"] == "A専用"
 
-    # Step 2: Pref No.1 removed; MOE A turns negative ('－'/'－', lift blank)
+    # Step 2: Pref No.1 removed; MOE A turns negative ('－'/'－', lift blank) -> 2 cases (carried pref:1 + separate MOE negative)
     pref_empty = w / "pref_empty.html"
     pref_empty.write_text(make_pref_html("令和8年12月13日", ""), encoding="utf-8")
     moe_a_neg = [
@@ -1915,13 +1982,14 @@ def test_24_review5_l_unnumbered_no_pref_carryover(tmp: Path) -> None:
         r2 = iwate_monitor.run_monitor(
             work_dir=w, pref_html_path=pref_empty, moe_pdf_path=dummy_pdf, moe_as_of_override="12月13日現在"
         )
-    assert len(r2["cases"]) == 1
-    assert r2["cases"][0]["status"] == common.STATUS_NEGATIVE
-    assert r2["cases"][0]["pref_no"] == ""
-    assert r2["cases"][0]["pref_removed"] is False
-    assert r2["cases"][0]["manual"] is None
+    assert len(r2["cases"]) == 2
+    r2_pref = [c for c in r2["cases"] if c["key"] == "pref:1"][0]
+    r2_moe = [c for c in r2["cases"] if c["key"] != "pref:1"][0]
+    assert r2_pref["missing_from_source"] is True and r2_pref["manual"]["note"] == "A専用"
+    assert r2_moe["status"] == common.STATUS_NEGATIVE
+    assert r2_moe["pref_no"] == "" and r2_moe["pref_removed"] is False and r2_moe["manual"] is None
 
-    # Step 3: Negative A updates lift to '12/14解除', and a new unnumbered pending B (same muni/date/species, lift blank) is added
+    # Step 3: Negative A updates lift to '12/14解除', and a new unnumbered pending B is added -> 3 cases (1 carried pref:1 + 2 unnumbered MOE)
     moe_a_neg_lifted = [
         "－", "12/9", "岩⼿県", "－", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
         "", "簡易陽性", "12/10", "陰性", "陰性（⾼病原性でない）", "12/13", "陰性（⾼病原性でない）", "12/10", "12/14解除",
@@ -1934,15 +2002,17 @@ def test_24_review5_l_unnumbered_no_pref_carryover(tmp: Path) -> None:
         r3 = iwate_monitor.run_monitor(
             work_dir=w, pref_html_path=pref_empty, moe_pdf_path=dummy_pdf, moe_as_of_override="12月14日現在"
         )
-    assert len(r3["cases"]) == 2
-    for c in r3["cases"]:
+    assert len(r3["cases"]) == 3
+    r3_unnum = [c for c in r3["cases"] if c["key"] != "pref:1"]
+    assert len(r3_unnum) == 2
+    for c in r3_unnum:
         assert c["pref_no"] == "", f"L: Unnumbered case received pref_no: {c}"
         assert c["pref_removed"] is False, f"L: Unnumbered case received pref_removed=True: {c}"
         assert c["manual"] is None, f"L: Unnumbered case stole 'A専用' manual note: {c}"
-    assert any("要確認" in msg and "pref:1" in msg for msg in r3["meta"]["warnings"]), (
-        f"L: Expected '要確認' warning for unmatched pref:1, got {r3['meta']['warnings']}"
+    assert any("要確認" in msg and "県No.1" in msg for msg in r3["meta"]["warnings"]), (
+        f"L: Expected '要確認' warning for vanished pref:1, got {r3['meta']['warnings']}"
     )
-    print("[PASS] (24) REVIEW5 L: Unnumbered rows never inherited pref_no/pref_removed/manual note and emitted '要確認' for pref:1")
+    print("[PASS] (24) REVIEW5 L: Unnumbered rows never inherited pref_no/pref_removed/manual note while vanished pref:1 stayed preserved with '要確認'")
 
 
 def test_25_review5_m_pref_date_correction(tmp: Path) -> None:
@@ -2050,16 +2120,25 @@ def test_26_review5_n_numbered_moe_missing_no_attr_substitution(tmp: Path) -> No
     assert r1["cases"][0]["status"] == common.STATUS_CONFIRMED
     before = snapshot_bytes(w)
 
-    # Stage 2: Pref No.1 kept, MOE #60 dropped, replaced by unnumbered same-triple row B (死亡野鳥) -> MUST exit non-zero & keep bytes identical
+    # Stage 2 (Principle 2(3)(b)): Pref No.1 kept, MOE #60 dropped, unnumbered same-triple row B appears ->
+    # exits 0, Pref No.1 preserves vanished MOE #60/pref#1 & confirmed status with missing_scope='moe' + '要確認', B is separate
     moe_b_unnum = [
         "疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "死亡野⿃", "オオハクチョウ", "ー",
         "1", "簡易陽性", "12/12", "検査中", "検査中", "検査中", "検査中", "12/12", "1/8予定",
     ]
     with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_b_unnum])):
         rc = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_p), "--moe-pdf", str(dummy_pdf)])
-    assert rc != 0, "N: Expected non-zero exit when MOE domestic #60 / pref #1 vanished and unnumbered B appeared"
-    assert snapshot_bytes(w) == before, "N: Existing 3 output files were modified on failure"
-    print("[PASS] (26) REVIEW5 N: Missing numbered MOE case rejected despite same-triple unnumbered row B; outputs byte-identical")
+    assert rc == 0, "N: Expected exit 0 (preserve vanished MOE #60 on Pref No.1 with '要確認')"
+    doc_n = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc_n["cases"]) == 2
+    c_a = [c for c in doc_n["cases"] if c["moe_case_no"] == 60][0]
+    c_b = [c for c in doc_n["cases"] if c["moe_case_no"] is None][0]
+    assert c_a["status"] == common.STATUS_CONFIRMED
+    assert c_a["moe_pref_case_no"] == 1 and c_a["pref_no"] == "1"
+    assert c_a["missing_from_source"] is True and c_a["missing_scope"] == "moe"
+    assert c_b["status"] == common.STATUS_PENDING and c_b["source_presence"] == "moe"
+    assert any("要確認" in msg and "国内60例目" in msg for msg in doc_n["meta"]["warnings"])
+    print("[PASS] (26) REVIEW5 N: Vanished MOE #60 preserved on Pref No.1 with '要確認' while unnumbered B stayed separate")
 
 
 def test_27_review5_o_duplicate_domestic_no_update(tmp: Path) -> None:
@@ -2128,7 +2207,8 @@ def test_28_review6_p1_unnumbered_negative_both_dashes(tmp: Path) -> None:
         rc1 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_1), "--moe-pdf", str(dummy_pdf)])
     assert rc1 == 0
 
-    # Stage 2: Pref removed, MOE negative + 12/14解除 + both domestic/pref case nos '－'
+    # Stage 2 (Principles 1, 2, 4): Pref removed, MOE negative + 12/14解除 + both numbers '－' ->
+    # exits 0, confirmed #60 preserved as-is with missing_from_source + '要確認', unnumbered negative shown separately
     pref_empty = w / "pref_empty.html"
     pref_empty.write_text(make_pref_html("令和8年12月15日", ""), encoding="utf-8")
     moe_neg_both_dash = [
@@ -2139,19 +2219,22 @@ def test_28_review6_p1_unnumbered_negative_both_dashes(tmp: Path) -> None:
     ]
     with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_neg_both_dash])):
         rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
-    assert rc2 == 0, "P1: Expected exit 0 when both MOE numbers become '－' on negative/lifted row"
+    assert rc2 == 0, "P1: Expected exit 0 (preserve vanished confirmed case + separate unnumbered negative)"
     doc = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
-    assert len(doc["cases"]) == 1
-    c = doc["cases"][0]
-    assert c["status"] == common.STATUS_NEGATIVE
-    assert c["source_presence"] == "moe"
-    assert c["moe_case_no"] is None and c["moe_pref_case_no"] is None
-    assert c["pref_no"] == "", f"P1: Unnumbered negative row must not inherit pref_no: {c}"
-    assert c["pref_removed"] is False, f"P1: Unnumbered negative row must not inherit pref_removed: {c}"
-    assert c["manual"] is None, f"P1: Unnumbered negative row must not inherit pref:1 manual note: {c}"
-    assert c["zone_lifted_status"] == "解除" and c["zone_lifted_date"] == "2026-12-14"
+    assert len(doc["cases"]) == 2
+    c_conf = [c for c in doc["cases"] if c["moe_case_no"] == 60][0]
+    c_neg = [c for c in doc["cases"] if c["moe_case_no"] is None][0]
+    assert c_conf["status"] == common.STATUS_CONFIRMED
+    assert c_conf["missing_from_source"] is True and c_conf["missing_scope"] == "all"
+    assert c_conf["manual"] is not None and c_conf["manual"]["note"] == "旧No.1専用注記"
+    assert c_neg["status"] == common.STATUS_NEGATIVE
+    assert c_neg["source_presence"] == "moe"
+    assert c_neg["moe_case_no"] is None and c_neg["moe_pref_case_no"] is None
+    assert c_neg["pref_no"] == "" and c_neg["pref_removed"] is False and c_neg["manual"] is None
+    assert c_neg["zone_lifted_status"] == "解除" and c_neg["zone_lifted_date"] == "2026-12-14"
+    assert any("要確認" in msg and "国内60例目" in msg for msg in doc["meta"]["warnings"])
 
-    # Sub-check 28b: 2 vanished previous numbered cases cannot BOTH be explained by 1 negative row
+    # Sub-check 28b: 2 vanished previous numbered cases + 1 negative row -> exits 0, both vanished cases preserved + 1 separate negative = 3 cases
     w2 = tmp / "t28b"
     w2.mkdir()
     pref_two = w2 / "pref_two.html"
@@ -2171,14 +2254,17 @@ def test_28_review6_p1_unnumbered_negative_both_dashes(tmp: Path) -> None:
     moe_61[3] = "2例⽬"
     with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_60, moe_61])):
         assert iwate_monitor.main(["--work-dir", str(w2), "--pref-html", str(pref_two), "--moe-pdf", str(dummy_pdf2)]) == 0
-    before = snapshot_bytes(w2)
     pref_empty2 = w2 / "pref_empty.html"
     pref_empty2.write_text(make_pref_html("令和8年12月15日", ""), encoding="utf-8")
     with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_neg_both_dash])):
-        rc_fail = iwate_monitor.main(["--work-dir", str(w2), "--pref-html", str(pref_empty2), "--moe-pdf", str(dummy_pdf2)])
-    assert rc_fail != 0, "P1: Single negative row must NOT explain 2 vanished previous cases"
-    assert snapshot_bytes(w2) == before, "P1: Output files modified on 1-row-for-2-cases failure"
-    print("[PASS] (28) REVIEW6 P1: Unnumbered negative/lifted row allowed (no pref carryover) & 1-row=1-explanation enforced")
+        rc_2b = iwate_monitor.main(["--work-dir", str(w2), "--pref-html", str(pref_empty2), "--moe-pdf", str(dummy_pdf2)])
+    assert rc_2b == 0
+    doc2b = json.loads((w2 / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc2b["cases"]) == 3
+    assert sum(1 for c in doc2b["cases"] if c["missing_from_source"]) == 2
+    assert any("国内60例目" in msg for msg in doc2b["meta"]["warnings"])
+    assert any("国内61例目" in msg for msg in doc2b["meta"]["warnings"])
+    print("[PASS] (28) REVIEW6 P1: Vanished confirmed cases preserved with '要確認' and unnumbered negative row kept separate without carryover")
 
 
 def test_29_review6_p2_lifted_before_negative(tmp: Path) -> None:
@@ -2208,14 +2294,17 @@ def test_29_review6_p2_lifted_before_negative(tmp: Path) -> None:
     moe_lifted_only[16] = "12/14解除"
     with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_lifted_only])):
         rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
-    assert rc2 == 0, "P2: Expected exit 0 when MOE row has finalized '12/14解除' even while result is still pending"
+    assert rc2 == 0, "P2: Expected exit 0 (preserve vanished pref:1 + separate unnumbered lifted MOE row)"
     doc = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
-    assert len(doc["cases"]) == 1
-    c = doc["cases"][0]
-    assert c["source_presence"] == "moe"
-    assert c["zone_lifted_status"] == "解除" and c["zone_lifted_date"] == "2026-12-14"
-    assert c["pref_no"] == "" and c["pref_removed"] is False
-    print("[PASS] (29) REVIEW6 P2: Finalized zone lift ('12/14解除') explains Pref removal without carryover")
+    assert len(doc["cases"]) == 2
+    c_pref = [c for c in doc["cases"] if c["key"] == "pref:1"][0]
+    c_moe = [c for c in doc["cases"] if c["key"] != "pref:1"][0]
+    assert c_pref["missing_from_source"] is True and c_pref["missing_scope"] == "all"
+    assert c_moe["source_presence"] == "moe"
+    assert c_moe["zone_lifted_status"] == "解除" and c_moe["zone_lifted_date"] == "2026-12-14"
+    assert c_moe["pref_no"] == "" and c_moe["pref_removed"] is False
+    assert any("要確認" in msg and "県No.1" in msg for msg in doc["meta"]["warnings"])
+    print("[PASS] (29) REVIEW6 P2: Vanished pref:1 preserved with '要確認' and unnumbered lifted MOE row kept separate")
 
 
 def test_30_review6_q_no_cross_merge_new_pref_with_negative_moe(tmp: Path) -> None:
@@ -2256,24 +2345,26 @@ def test_30_review6_q_no_cross_merge_new_pref_with_negative_moe(tmp: Path) -> No
     ]
     with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_a2])):
         rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_2), "--moe-pdf", str(dummy_pdf)])
-    assert rc2 == 0, "Q: Expected exit 0 when Pref No.2 (pending) and MOE A (negative) remain independent"
+    assert rc2 == 0, "Q: Expected exit 0 when vanished pref:1 is preserved and new Pref No.2 & MOE A remain independent"
     doc = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
-    assert len(doc["cases"]) == 2, f"Q: Expected 2 separate cases, got {len(doc['cases'])}: {doc['cases']}"
-    by_pres = {c["source_presence"]: c for c in doc["cases"]}
-    assert set(by_pres.keys()) == {"pref", "moe"}, f"Q: Expected separate pref & moe cases, got {by_pres.keys()}"
-    assert by_pres["pref"]["pref_no"] == "2" and by_pres["pref"]["status"] == common.STATUS_PENDING
-    assert by_pres["pref"]["zone_designated"] == "2026-12-12"
-    assert by_pres["moe"]["status"] == common.STATUS_NEGATIVE
-    assert by_pres["moe"]["pref_no"] == "" and by_pres["moe"]["pref_removed"] is False
-    assert by_pres["moe"]["zone_designated"] == "2026-12-10" and by_pres["moe"]["zone_lifted_status"] == "解除"
+    assert len(doc["cases"]) == 3, f"Q: Expected 3 cases (preserved pref:1 + live pref:2 + live MOE A), got {len(doc['cases'])}: {doc['cases']}"
+    c_p1 = [c for c in doc["cases"] if c["pref_no"] == "1"][0]
+    c_p2 = [c for c in doc["cases"] if c["pref_no"] == "2"][0]
+    c_moe = [c for c in doc["cases"] if c["source_presence"] == "moe"][0]
+    assert c_p1["missing_from_source"] is True and c_p1["status"] == common.STATUS_PENDING
+    assert c_p2["source_presence"] == "pref" and c_p2["status"] == common.STATUS_PENDING
+    assert c_p2["zone_designated"] == "2026-12-12"
+    assert c_moe["status"] == common.STATUS_NEGATIVE
+    assert c_moe["pref_no"] == "" and c_moe["pref_removed"] is False
+    assert c_moe["zone_designated"] == "2026-12-10" and c_moe["zone_lifted_status"] == "解除"
     summary = doc["meta"]["summary"]
-    assert summary["confirmed"] == 0 and summary["pending"] == 1 and summary["negative"] == 1
+    assert summary["confirmed"] == 0 and summary["pending"] == 2 and summary["negative"] == 1
     assert summary["detected_municipalities"] == 1
     assert any(
         "要確認" in msg and "県No.2" in msg and "環境省公表行" in msg
         for msg in doc["meta"]["warnings"]
     ), f"Q: Expected '要確認' warning for remaining unmatched Pref No.2 & MOE A in same triple, got {doc['meta']['warnings']}"
-    print("[PASS] (30) REVIEW6 Q: New Pref No.2 (pending) and MOE A (negative/lifted) kept strictly separate with '要確認' warning & accurate counts")
+    print("[PASS] (30) REVIEW6 Q: Vanished pref:1 preserved and new Pref No.2 & MOE A kept strictly separate with '要確認' warnings")
 
 
 def test_31_review6_r_promoted_duplicate_domestic_no(tmp: Path) -> None:
@@ -2388,14 +2479,21 @@ def test_33_review6_t_unexplained_domestic_no_vanished(tmp: Path) -> None:
         assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_p), "--moe-pdf", str(dummy_pdf)]) == 0
     before = snapshot_bytes(w)
 
-    # Stage 2: Domestic #60 silently becomes '－' while pref #1, confirmed result, and 1/6予定 stay unchanged
+    # Stage 2 (Principle 2(3)(b)): Domestic #60 silently becomes '－' while pref #1, confirmed result, and 1/6予定 stay ->
+    # exits 0, preserves domestic #60 with missing_from_source=True, missing_scope='moe', and emits '要確認'
     moe_missing_domestic = list(moe_confirmed)
     moe_missing_domestic[0] = "－"
     with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_missing_domestic])):
         rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_p), "--moe-pdf", str(dummy_pdf)])
-    assert rc2 != 0, "T: Expected non-zero exit when domestic #60 vanishes unexplained despite pref #1 remaining"
-    assert snapshot_bytes(w) == before, "T: Existing 3 output files were modified on unexplained domestic no disappearance"
-    print("[PASS] (33) REVIEW6 T: Unexplained disappearance of domestic #60 rejected despite pref #1 remaining; outputs byte-identical")
+    assert rc2 == 0, "T: Expected exit 0 (preserve vanished domestic #60 with '要確認')"
+    doc_t = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc_t["cases"]) == 1
+    ct = doc_t["cases"][0]
+    assert ct["moe_case_no"] == 60 and ct["moe_pref_case_no"] == 1 and ct["pref_no"] == "1"
+    assert ct["status"] == common.STATUS_CONFIRMED
+    assert ct["missing_from_source"] is True and ct["missing_scope"] == "moe"
+    assert any("要確認" in msg and "国内60例目" in msg for msg in doc_t["meta"]["warnings"])
+    print("[PASS] (33) REVIEW6 T: Vanished domestic #60 preserved with missing_scope='moe' and '要確認' warning (exit 0)")
 
 
 def test_34_review7_u_unmatched_same_triple_always_warns(tmp: Path) -> None:
@@ -2500,14 +2598,21 @@ def test_35_review7_v_existing_negative_cannot_explain_vanished_confirmed(tmp: P
             assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_1), "--moe-pdf", str(dummy_pdf)]) == 0
         before = snapshot_bytes(w)
 
-        # Stage 2: A vanishes from BOTH tables, only pre-existing B remains unchanged -> MUST fail-safe (exit != 0)
+        # Stage 2 (Principles 1 & 2): A vanishes from BOTH tables, only pre-existing B remains ->
+        # exits 0, confirmed A is preserved with missing_from_source + '要確認', B stays separate negative (2 cases total)
         pref_empty = w / "pref_empty.html"
         pref_empty.write_text(make_pref_html("令和8年12月15日", ""), encoding="utf-8")
         with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_b])):
             rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
-        assert rc2 != 0, f"V-{label}: Expected non-zero exit when A vanishes and only pre-existing negative B remains"
-        assert snapshot_bytes(w) == before, f"V-{label}: Existing 3 output files were modified on rejected drop"
-    print("[PASS] (35) REVIEW7 V: Pre-existing unnumbered negative row B rejected as explainer for vanished numbered case A (both diff & same zone_designated)")
+        assert rc2 == 0, f"V-{label}: Expected exit 0 (preserve vanished confirmed A + separate negative B)"
+        doc_v = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+        assert len(doc_v["cases"]) == 2
+        ca = [c for c in doc_v["cases"] if c["moe_case_no"] == 60][0]
+        cb = [c for c in doc_v["cases"] if c["moe_case_no"] is None][0]
+        assert ca["status"] == common.STATUS_CONFIRMED and ca["missing_from_source"] is True and ca["missing_scope"] == "all"
+        assert cb["status"] == common.STATUS_NEGATIVE and cb["missing_from_source"] is False
+        assert any("要確認" in msg and "国内60例目" in msg for msg in doc_v["meta"]["warnings"])
+    print("[PASS] (35) REVIEW7 V: Vanished confirmed case A preserved with '要確認' alongside pre-existing negative B (both diff & same zone_designated)")
 
 
 def test_36_review7_w_non_bird_sample_display_fields(tmp: Path) -> None:
@@ -2598,6 +2703,221 @@ def test_37_review7_x_no_unnumbered_merge_when_both_lifted(tmp: Path) -> None:
     print("[PASS] (37) REVIEW7 X: Unnumbered lifted MOE row kept separate from lifted Pref row with '要確認' warning; numbered control merges cleanly")
 
 
+def test_38_review8_y_discrepant_count_negative_does_not_absorb_confirmed(tmp: Path) -> None:
+    """(38) REVIEW8 Y: Confirmed A (1 bird, moe:60/pref#1/Pref No.1) vanishes while MOE has unnumbered 2-bird negative row ->
+    exits 0, A is preserved as confirmed with missing_from_source + '要確認', 2-bird negative row is separate (total 2: confirmed=1, negative=1);
+    3rd run does not duplicate and keeps warning."""
+    w = tmp / "t38_y"
+    w.mkdir()
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    pref_1 = w / "pref1.html"
+    pref_1.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定"),
+        ),
+        encoding="utf-8",
+    )
+    moe_a = [
+        "60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_a])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_1), "--moe-pdf", str(dummy_pdf)]) == 0
+
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月15日", ""), encoding="utf-8")
+    moe_neg_2birds = [
+        "－", "12/9", "岩⼿県", "－", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "2", "簡易陽性", "12/10", "H5/H7以外",
+        "陰性\n（⾼病原性でない、その他\n⿃インフルエンザウイルス）", "12/14",
+        "陰性\n（⾼病原性でない、その他\n⿃インフルエンザウイルス）", "12/10", "12/14解除",
+    ]
+    for run_no in (2, 3):
+        with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_neg_2birds])):
+            rc = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+        assert rc == 0, f"Y run {run_no}: Expected exit 0"
+        doc = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+        assert len(doc["cases"]) == 2, f"Y run {run_no}: Expected 2 cases (no dup), got {len(doc['cases'])}"
+        assert doc["meta"]["summary"]["confirmed"] == 1 and doc["meta"]["summary"]["negative"] == 1
+        ca = [c for c in doc["cases"] if c["moe_case_no"] == 60][0]
+        cb = [c for c in doc["cases"] if c["moe_case_no"] is None][0]
+        assert ca["status"] == common.STATUS_CONFIRMED and ca["positive_count"] == 1
+        assert ca["moe_pref_case_no"] == 1 and ca["pref_no"] == "1"
+        assert ca["missing_from_source"] is True and ca["missing_scope"] == "all"
+        assert cb["status"] == common.STATUS_NEGATIVE and cb["positive_count"] == 2
+        assert cb["missing_from_source"] is False
+        assert any("要確認" in msg and "国内60例目" in msg for msg in doc["meta"]["warnings"])
+        html_out = (w / iwate_monitor.OUTPUT_HTML_NAME).read_text(encoding="utf-8")
+        assert "前回まで公表／今回の資料に見当たらない（要確認）" in html_out
+    print("[PASS] (38) REVIEW8 Y: Vanished confirmed A (1 bird) preserved with '要確認' and 2-bird negative row kept separate across re-runs")
+
+
+def test_39_review8_z_lifted_then_negative_and_removal_confirmed_lifecycle(tmp: Path) -> None:
+    """(39) REVIEW8 Z + removal_confirmed lifecycle:
+    Run 1: Pref No.1 + MOE unnumbered (pending, 1/6予定) -> 1 both case.
+    Run 2: MOE lift -> 12/14解除 -> 2 separate cases + '要確認'.
+    Run 3: MOE final_result -> negative & Pref empty -> exit 0, Pref No.1 preserved (pending + missing + '要確認'), MOE negative separate.
+    Run 4: Add manual_overrides pref:1 removal_confirmed -> '県表から削除済み（確認済み）', warnings == [].
+    Run 5: Pref No.1 reappears in Pref table -> live data takes precedence, missing_from_source=False, removal_confirmed=''.
+    """
+    w = tmp / "t39_z"
+    w.mkdir()
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    pref_1 = w / "pref1.html"
+    pref_1.write_text(
+        make_pref_html(
+            "令和8年12月10日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", ""),
+        ),
+        encoding="utf-8",
+    )
+    moe_1 = [
+        "疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定",
+    ]
+    # Run 1
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_1])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_1), "--moe-pdf", str(dummy_pdf)]) == 0
+    doc1 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc1["cases"]) == 1 and doc1["cases"][0]["source_presence"] == "both" and doc1["meta"]["warnings"] == []
+
+    # Run 2: MOE lifted only
+    moe_2 = list(moe_1)
+    moe_2[16] = "12/14解除"
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_2])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_1), "--moe-pdf", str(dummy_pdf)]) == 0
+    doc2 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc2["cases"]) == 2
+    assert any("要確認" in msg for msg in doc2["meta"]["warnings"])
+
+    # Run 3: MOE turns negative & Pref table becomes empty -> MUST exit 0 (never halt!)
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月15日", ""), encoding="utf-8")
+    moe_3_neg = [
+        "－", "12/9", "岩⼿県", "－", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5/H7以外",
+        "陰性\n（⾼病原性でない、その他\n⿃インフルエンザウイルス）", "12/15",
+        "陰性\n（⾼病原性でない、その他\n⿃インフルエンザウイルス）", "12/10", "12/14解除",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_3_neg])):
+        rc3 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc3 == 0, "Z Run 3: Expected exit 0 when MOE turns negative after prior lift and Pref No.1 disappears"
+    doc3 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc3["cases"]) == 2
+    c_p1 = [c for c in doc3["cases"] if c["key"] == "pref:1"][0]
+    c_moe = [c for c in doc3["cases"] if c["key"] != "pref:1"][0]
+    assert c_p1["status"] == common.STATUS_PENDING and c_p1["missing_from_source"] is True and c_p1["missing_scope"] == "all"
+    assert c_moe["status"] == common.STATUS_NEGATIVE and c_moe["missing_from_source"] is False
+    assert any("要確認" in msg and "県No.1" in msg for msg in doc3["meta"]["warnings"])
+
+    # Run 4: Add removal_confirmed to manual_overrides.json -> confirmed removed, warnings == []
+    manual_path = w / iwate_monitor.MANUAL_OVERRIDES_NAME
+    manual_path.write_text(
+        json.dumps(
+            {"cases": {"pref:1": {"removal_confirmed": "陰性のため県表から削除（2026-12-15 確認）"}}},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_3_neg])):
+        rc4 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc4 == 0
+    doc4 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc4["cases"]) == 2
+    c_p1_4 = [c for c in doc4["cases"] if c["key"] == "pref:1"][0]
+    assert c_p1_4["missing_from_source"] is True
+    assert c_p1_4["removal_confirmed"] == "陰性のため県表から削除（2026-12-15 確認）"
+    assert c_p1_4["pref_removed"] is True
+    assert doc4["meta"]["warnings"] == [], f"Z Run 4: Expected 0 warnings after removal_confirmed, got {doc4['meta']['warnings']}"
+    html4 = (w / iwate_monitor.OUTPUT_HTML_NAME).read_text(encoding="utf-8")
+    assert "県表から削除済み（確認済み）" in html4
+    assert "陰性のため県表から削除（2026-12-15 確認）" in html4
+
+    # Run 5: Pref No.1 reappears in Pref table -> live data takes precedence, missing_from_source=False, removal_confirmed=''
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_3_neg])):
+        rc5 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_1), "--moe-pdf", str(dummy_pdf)])
+    assert rc5 == 0
+    doc5 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    c_p1_5 = [c for c in doc5["cases"] if c["key"] == "pref:1"][0]
+    assert c_p1_5["missing_from_source"] is False
+    assert c_p1_5["removal_confirmed"] == ""
+    assert c_p1_5["pref_listed"] is True and c_p1_5["pref_removed"] is False
+    print("[PASS] (39) REVIEW8 Z: Lifted->negative transition continued with exit 0, removal_confirmed cleared warnings, and reappearance prioritized live data")
+
+
+def test_40_review8_aa_pref_removed_with_unchanged_numbered_moe(tmp: Path) -> None:
+    """(40) REVIEW8 AA: Pref No.1 (lifted 12/14) + MOE #60/pref#1 (confirmed, lifted 12/14) ->
+    Pref becomes empty while MOE row stays unchanged -> exit 0, confirmed 1 case preserves pref_no='1' with missing_scope='pref'
+    & '要確認' on every run; adding removal_confirmed clears warning."""
+    w = tmp / "t40_aa"
+    w.mkdir()
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    pref_1 = w / "pref1.html"
+    pref_1.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", "12月14日解除"),
+        ),
+        encoding="utf-8",
+    )
+    moe_60 = [
+        "60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "12/14解除",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_60])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_1), "--moe-pdf", str(dummy_pdf)]) == 0
+    doc1 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc1["cases"]) == 1 and doc1["cases"][0]["source_presence"] == "both" and doc1["meta"]["warnings"] == []
+
+    # Run 2 & 3: Pref empty, MOE unchanged -> exit 0, 1 confirmed case, missing_scope='pref', persistent '要確認'
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月15日", ""), encoding="utf-8")
+    for run_no in (2, 3):
+        with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_60])):
+            rc = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+        assert rc == 0, f"AA Run {run_no}: Expected exit 0"
+        doc = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+        assert len(doc["cases"]) == 1
+        c = doc["cases"][0]
+        assert c["status"] == common.STATUS_CONFIRMED
+        assert c["moe_case_no"] == 60 and c["moe_pref_case_no"] == 1 and c["pref_no"] == "1"
+        assert c["pref_listed"] is False
+        assert c["missing_from_source"] is True and c["missing_scope"] == "pref"
+        assert c["missing_sources"] == ["pref"]
+        assert any("要確認" in msg and "県No.1" in msg for msg in doc["meta"]["warnings"]), (
+            f"AA Run {run_no}: Missing '要確認' warning: {doc['meta']['warnings']}"
+        )
+        html_out = (w / iwate_monitor.OUTPUT_HTML_NAME).read_text(encoding="utf-8")
+        assert "前回まで県公表／今回の県資料に見当たらない（要確認）" in html_out
+
+    # Run 4: Confirm removal via manual_overrides -> clears warnings
+    (w / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
+        json.dumps(
+            {"cases": {"pref:1": {"removal_confirmed": "県表から削除確認済み（2026-12-15 確認）"}}},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_60])):
+        rc4 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc4 == 0
+    doc4 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc4["cases"]) == 1
+    assert doc4["cases"][0]["removal_confirmed"] == "県表から削除確認済み（2026-12-15 確認）"
+    assert doc4["cases"][0]["pref_removed"] is True
+    assert doc4["meta"]["warnings"] == [], f"AA Run 4: Unexpected warnings: {doc4['meta']['warnings']}"
+    print("[PASS] (40) REVIEW8 AA: Pref removal with unchanged numbered MOE preserved pref_no with persistent '要確認' and cleared on removal_confirmed")
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="iwate-verify-"))
     try:
@@ -2638,7 +2958,10 @@ def main() -> int:
         test_35_review7_v_existing_negative_cannot_explain_vanished_confirmed(tmp)
         test_36_review7_w_non_bird_sample_display_fields(tmp)
         test_37_review7_x_no_unnumbered_merge_when_both_lifted(tmp)
-        print("=== ALL 37 BACKEND VERIFICATION SCENARIOS PASSED ===")
+        test_38_review8_y_discrepant_count_negative_does_not_absorb_confirmed(tmp)
+        test_39_review8_z_lifted_then_negative_and_removal_confirmed_lifecycle(tmp)
+        test_40_review8_aa_pref_removed_with_unchanged_numbered_moe(tmp)
+        print("=== ALL 40 BACKEND VERIFICATION SCENARIOS PASSED ===")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

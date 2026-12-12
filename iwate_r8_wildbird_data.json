@@ -21,8 +21,8 @@
       "listed_municipalities": 1
     },
     "warnings": [],
-    "updated_at": "2026-12-12T13:24:26+09:00",
-    "checked_at": "2026-12-12T13:28:12+09:00"
+    "updated_at": "2026-12-12T13:49:44+09:00",
+    "checked_at": "2026-12-12T13:49:47+09:00"
   },
   "cases": [
     {
@@ -47,6 +47,10 @@
       "pref_no": "1",
       "pref_listed": true,
       "pref_removed": false,
+      "missing_from_source": false,
+      "missing_sources": [],
+      "missing_scope": "",
+      "removal_confirmed": "",
       "source_presence": "both",
       "rapid_test_result": "簡易陽性",
       "rapid_test_date": "2026-12-10",

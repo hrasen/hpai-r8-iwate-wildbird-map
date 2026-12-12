@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import logging
@@ -276,6 +277,8 @@ def _load_manual_overrides(path: Path) -> dict[str, Any]:
     cases = data.get("cases", {})
     if not isinstance(cases, dict):
         raise ValueError(f"{path.name} の 'cases' はオブジェクトである必要があります")
+    if "records" in data and not isinstance(data["records"], dict):
+        raise ValueError(f"{path.name} の 'records' はオブジェクトである必要があります")
     return data
 
 
@@ -436,24 +439,33 @@ def _rows_compatible_unnumbered(m_row: dict[str, Any], p_row: dict[str, Any]) ->
     return True
 
 
+def _pref_no_key(val: Any) -> int | str | None:
+    s = normalize_compact(val)
+    if not s:
+        return None
+    n = _parse_case_no_int(s)
+    return n if n is not None else s
+
+
 def _match_previous_by_official_no(
     items: list[dict[str, Any]],
     prev_cases: list[dict[str, Any]],
-) -> dict[int, dict[str, Any]]:
+) -> tuple[dict[int, dict[str, Any]], set[int]]:
     """Match current items to prev_cases strictly 1-to-1 using official published numbers ONLY.
 
     Unnumbered rows are never tracked across runs. No attribute fallbacks are used.
+    Returns (matched_by_item_idx, matched_prev_indices).
     Levels:
       1. moe_case_no (strict 1-to-1, excluding conflicting moe_pref_case_no/pref_no)
       2. moe_pref_case_no / pref_no (strict 1-to-1; handles domestic no duplication/correction)
     """
     if not items or not prev_cases:
-        return {}
+        return {}, set()
 
     prev_meta: list[dict[str, Any]] = []
     for pc in prev_cases:
         p_moe = _parse_case_no_int(pc.get("moe_case_no"))
-        p_pref = _parse_case_no_int(pc.get("pref_no"))
+        p_pref = _pref_no_key(pc.get("pref_no"))
         p_mpref = _parse_case_no_int(pc.get("moe_pref_case_no"))
         prev_meta.append(
             {
@@ -466,7 +478,7 @@ def _match_previous_by_official_no(
     item_meta: list[dict[str, Any]] = []
     for it in items:
         i_moe = _parse_case_no_int(it.get("moe_case_no"))
-        i_pref = _parse_case_no_int(it.get("pref_no"))
+        i_pref = _pref_no_key(it.get("pref_no"))
         i_mpref = _parse_case_no_int(it.get("moe_pref_case_no"))
         item_meta.append(
             {
@@ -480,8 +492,8 @@ def _match_previous_by_official_no(
     used_prev: set[int] = set()
 
     def _run_level(key_field: str, check_pref_conflict: bool) -> None:
-        cur_groups: dict[int, list[int]] = {}
-        prev_groups: dict[int, list[int]] = {}
+        cur_groups: dict[Any, list[int]] = {}
+        prev_groups: dict[Any, list[int]] = {}
         for i_idx, im in enumerate(item_meta):
             if i_idx in used_items:
                 continue
@@ -515,7 +527,7 @@ def _match_previous_by_official_no(
     # Level 2: Prefectural case number (pref_no or moe_pref_case_no)
     _run_level("eff_pref", check_pref_conflict=False)
 
-    return matched
+    return matched, used_prev
 
 
 def _record_warning(warnings: list[str], message: str) -> None:
@@ -629,78 +641,6 @@ def merge_sources(
                 moe_to_pref[mi] = pi
                 matched_pref_indices.add(pi)
 
-    # Detect & report ANY remaining unmatched (Pref, MOE) rows sharing (municipality_code, collection_date, species)
-    # without conflicting explicit prefectural numbers — regardless of count, zone_designated, or status/lift differences (Issues U, X).
-    unmatched_m_by_triple: dict[tuple[str, str, str], list[int]] = {}
-    unmatched_p_by_triple: dict[tuple[str, str, str], list[int]] = {}
-    for m_idx, m_row in enumerate(moe_rows):
-        if m_idx not in moe_to_pref:
-            tk = (m_row["municipality_code"], m_row["collection_date"], normalize_compact(m_row["species"]))
-            unmatched_m_by_triple.setdefault(tk, []).append(m_idx)
-    for p_idx, p_row in enumerate(pref_rows):
-        if p_idx not in matched_pref_indices:
-            tk = (p_row["municipality_code"], p_row["collection_date"], normalize_compact(p_row["species"]))
-            unmatched_p_by_triple.setdefault(tk, []).append(p_idx)
-
-    def _fmt_moe_row_label(m_row: dict[str, Any]) -> str:
-        if m_row.get("moe_case_no") is not None:
-            return f"環境省公表行（国内{m_row['moe_case_no']}例目）"
-        if m_row.get("moe_pref_case_no") is not None:
-            return f"環境省公表行（県内{m_row['moe_pref_case_no']}例目）"
-        return "環境省公表行（未採番）"
-
-    for tk in sorted(set(unmatched_m_by_triple) & set(unmatched_p_by_triple)):
-        m_list = unmatched_m_by_triple[tk]
-        p_list = unmatched_p_by_triple[tk]
-        cand_m = [mi for mi in m_list if any(not _has_conflicting_pref_no(moe_rows[mi], pref_rows[pi]) for pi in p_list)]
-        cand_p = [pi for pi in p_list if any(not _has_conflicting_pref_no(moe_rows[mi], pref_rows[pi]) for mi in m_list)]
-        if cand_m and cand_p:
-            sample_m = moe_rows[cand_m[0]]
-            reasons: list[str] = []
-            has_count_diff = False
-            has_des_diff = False
-            has_status_diff = False
-            for mi in cand_m:
-                mr = moe_rows[mi]
-                m_st = classify_status(mr, None)
-                m_lift = mr.get("zone_lifted_status") == "解除"
-                m_cnt = mr.get("positive_count")
-                m_des = mr.get("zone_designated") or ""
-                for pi in cand_p:
-                    pr = pref_rows[pi]
-                    if _has_conflicting_pref_no(mr, pr):
-                        continue
-                    p_st = classify_status(None, pr)
-                    p_cnt = pr.get("positive_count")
-                    p_des = pr.get("zone_designated") or ""
-                    if m_cnt is not None and p_cnt is not None and m_cnt != p_cnt:
-                        has_count_diff = True
-                    if m_des and p_des and m_des != p_des:
-                        has_des_diff = True
-                    if (m_st == STATUS_NEGATIVE or m_lift) and p_st != STATUS_NEGATIVE:
-                        has_status_diff = True
-            if has_count_diff:
-                reasons.append("羽数不一致")
-            if has_des_diff:
-                reasons.append("指定日不一致")
-            if has_status_diff:
-                reasons.append("状態・解除状況の不一致")
-            if len(cand_m) > 1 or len(cand_p) > 1:
-                reasons.append("複数候補あり")
-            if not reasons:
-                reasons.append("一意に突合不能")
-
-            pref_desc = "・".join(
-                f"県No.{pref_rows[pi]['pref_no']}" if pref_rows[pi].get("pref_no") else "県公表行"
-                for pi in cand_p
-            )
-            moe_desc = "・".join(_fmt_moe_row_label(moe_rows[mi]) for mi in cand_m)
-            _record_warning(
-                warnings,
-                f"要確認: 同一事例の可能性あり（{sample_m['municipality']} / {sample_m['collection_date']} / {sample_m['species']}: "
-                f"{pref_desc} と {moe_desc}、{'・'.join(reasons)}のため自動突合を保留しました）",
-            )
-
     pairs: list[tuple[dict[str, Any] | None, dict[str, Any] | None]] = []
     for m_idx, m_row in enumerate(moe_rows):
         p_idx = moe_to_pref.get(m_idx)
@@ -797,8 +737,15 @@ def merge_sources(
             }
         )
 
-    # Cross-run matching by official published numbers ONLY (used solely for numbered negative pref_removed history)
-    prev_matches = _match_previous_by_official_no(pair_items, prev_cases)
+    # Cross-run matching by official published numbers ONLY (Principles 1 & 2)
+    prev_matches, matched_prev_indices = _match_previous_by_official_no(pair_items, prev_cases)
+
+    # Count current MOE domestic case numbers to recognize Scenario O (duplicate domestic no typo correction)
+    cur_moe_no_counts: dict[int, int] = {}
+    for m_row in moe_rows:
+        mno = _parse_case_no_int(m_row.get("moe_case_no"))
+        if mno is not None:
+            cur_moe_no_counts[mno] = cur_moe_no_counts.get(mno, 0) + 1
 
     # Build unified records (keys and manual overrides are assigned statelessly below)
     records: list[dict[str, Any]] = []
@@ -814,6 +761,10 @@ def merge_sources(
         municipality_code = it["municipality_code"]
         collection_date = it["collection_date"]
         species = it["species"]
+        sample_type = it["sample_type"]
+        is_non_bird = is_non_bird_sample_type(sample_type)
+        is_rare_species = m_row["is_rare_species"] if m_row else None
+        rare_species_raw = m_row["rare_species_raw"] if m_row else ""
         moe_case_no = it["moe_case_no"]
         moe_case_no_raw = it["moe_case_no_raw"]
         moe_pref_case_no = it["moe_pref_case_no"]
@@ -822,26 +773,12 @@ def merge_sources(
         positive_count = it["positive_count"]
         positive_count_raw = it["positive_count_raw"]
         rapid_test_result = it["rapid_test_result"]
-
-        prev_match = prev_matches.get(idx)
-        status = classify_status(m_row, p_row)
-
-        if p_row is not None:
-            pref_listed = True
-            pref_removed = False
-        else:
-            pref_listed = False
-            pref_removed = False
-            has_moe_official_no = (moe_case_no is not None) or (moe_pref_case_no is not None)
-            if (
-                status == STATUS_NEGATIVE
-                and has_moe_official_no
-                and prev_match is not None
-                and (prev_match.get("pref_listed") or prev_match.get("pref_removed"))
-                and prev_match.get("pref_no")
-            ):
-                pref_removed = True
-                pref_no = str(prev_match["pref_no"])
+        rapid_test_date = it["rapid_test_date"]
+        rapid_test_date_raw = it["rapid_test_date_raw"]
+        zone_lifted_date = it["zone_lifted_date"]
+        zone_lifted_status = it["zone_lifted_status"]
+        zone_lifted_display = it["zone_lifted_display"]
+        zone_lifted_raw = it["zone_lifted_raw"]
 
         # Test & zone summary fields (source-faithful; empty stays empty)
         ha_subtype = m_row["ha_subtype"] if m_row else ""
@@ -849,6 +786,95 @@ def merge_sources(
         gene_test_date = m_row["gene_test_date"] if m_row else ""
         gene_test_date_raw = m_row["gene_test_date_raw"] if m_row else ""
         final_result = m_row["final_result"] if m_row else ""
+
+        prev_match = prev_matches.get(idx)
+        status = classify_status(m_row, p_row)
+        pref_listed = p_row is not None
+        pref_removed = False
+        moe_raw_out = m_row
+        missing_sources: list[str] = []
+
+        if prev_match is not None:
+            prev_pref_no = normalize_compact(prev_match.get("pref_no"))
+            prev_moe_no = _parse_case_no_int(prev_match.get("moe_case_no"))
+            prev_mpref_no = _parse_case_no_int(prev_match.get("moe_pref_case_no"))
+
+            # Principle 2(3)(a): Pref row disappeared while MOE numbered row remains
+            if p_row is None and prev_pref_no:
+                pref_no = str(prev_match["pref_no"])
+                missing_sources.append("pref")
+
+            # Principle 2(3)(b): MOE numbered row or MOE official number(s) disappeared
+            if prev_moe_no is not None or prev_mpref_no is not None:
+                if m_row is None:
+                    # Entire MOE row vanished while Pref row remains: preserve previous MOE values & numbers
+                    missing_sources.append("moe")
+                    moe_case_no = prev_moe_no
+                    moe_case_no_raw = str(prev_match.get("moe_case_no_raw") or "")
+                    moe_pref_case_no = prev_mpref_no
+                    moe_pref_case_no_raw = str(prev_match.get("moe_pref_case_no_raw") or "")
+                    moe_raw_out = copy.deepcopy(prev_match.get("moe_raw"))
+                    if prev_match.get("status"):
+                        status = str(prev_match["status"])
+                    if prev_match.get("sample_type"):
+                        sample_type = str(prev_match["sample_type"])
+                        is_non_bird = bool(prev_match.get("is_non_bird_sample", is_non_bird_sample_type(sample_type)))
+                    if prev_match.get("is_rare_species") is not None:
+                        is_rare_species = prev_match.get("is_rare_species")
+                    if prev_match.get("rare_species_raw"):
+                        rare_species_raw = str(prev_match["rare_species_raw"])
+                    if prev_match.get("rapid_test_date"):
+                        rapid_test_date = str(prev_match["rapid_test_date"])
+                    if prev_match.get("rapid_test_date_raw"):
+                        rapid_test_date_raw = str(prev_match["rapid_test_date_raw"])
+                    if prev_match.get("ha_subtype"):
+                        ha_subtype = str(prev_match["ha_subtype"])
+                    if prev_match.get("gene_pathogenicity"):
+                        gene_pathogenicity = str(prev_match["gene_pathogenicity"])
+                    if prev_match.get("gene_test_date"):
+                        gene_test_date = str(prev_match["gene_test_date"])
+                    if prev_match.get("gene_test_date_raw"):
+                        gene_test_date_raw = str(prev_match["gene_test_date_raw"])
+                    if prev_match.get("final_result"):
+                        final_result = str(prev_match["final_result"])
+                    if not zone_lifted_raw and prev_match.get("zone_lifted_raw"):
+                        zone_lifted_date = str(prev_match.get("zone_lifted_date") or "")
+                        zone_lifted_status = str(prev_match.get("zone_lifted_status") or "")
+                        zone_lifted_display = str(prev_match.get("zone_lifted_display") or "")
+                        zone_lifted_raw = str(prev_match.get("zone_lifted_raw") or "")
+                else:
+                    # MOE row is present, check if domestic or pref number vanished
+                    # Exception (Scenario O): same moe_pref_case_no switched to another valid duplicate domestic no
+                    is_scenario_o = (
+                        prev_moe_no is not None
+                        and moe_case_no is not None
+                        and moe_case_no != prev_moe_no
+                        and prev_mpref_no is not None
+                        and moe_pref_case_no == prev_mpref_no
+                        and cur_moe_no_counts.get(moe_case_no, 0) >= 2
+                    )
+                    moe_no_vanished = False
+                    if not is_scenario_o:
+                        if prev_moe_no is not None and moe_case_no is None:
+                            moe_case_no = prev_moe_no
+                            moe_case_no_raw = str(prev_match.get("moe_case_no_raw") or f"{prev_moe_no}例目")
+                            moe_no_vanished = True
+                        if prev_mpref_no is not None and moe_pref_case_no is None:
+                            moe_pref_case_no = prev_mpref_no
+                            moe_pref_case_no_raw = str(prev_match.get("moe_pref_case_no_raw") or f"{prev_mpref_no}例目")
+                            moe_no_vanished = True
+                    if moe_no_vanished:
+                        missing_sources.append("moe")
+
+        missing_from_source = bool(missing_sources)
+        if not missing_sources:
+            missing_scope = ""
+        elif "pref" in missing_sources and "moe" in missing_sources:
+            missing_scope = "all"
+        elif "pref" in missing_sources:
+            missing_scope = "pref"
+        else:
+            missing_scope = "moe"
 
         discrepancies = _compute_discrepancies(p_row, m_row)
 
@@ -862,10 +888,10 @@ def merge_sources(
                 "municipality": municipality,
                 "municipality_code": municipality_code,
                 "species": species,
-                "sample_type": it["sample_type"],
-                "is_non_bird_sample": is_non_bird_sample_type(it["sample_type"]),
-                "is_rare_species": m_row["is_rare_species"] if m_row else None,
-                "rare_species_raw": m_row["rare_species_raw"] if m_row else "",
+                "sample_type": sample_type,
+                "is_non_bird_sample": is_non_bird,
+                "is_rare_species": is_rare_species,
+                "rare_species_raw": rare_species_raw,
                 "positive_count": positive_count,
                 "positive_count_raw": positive_count_raw,
                 "moe_case_no": moe_case_no,
@@ -875,10 +901,14 @@ def merge_sources(
                 "pref_no": pref_no,
                 "pref_listed": pref_listed,
                 "pref_removed": pref_removed,
+                "missing_from_source": missing_from_source,
+                "missing_sources": missing_sources,
+                "missing_scope": missing_scope,
+                "removal_confirmed": "",
                 "source_presence": source_presence,
                 "rapid_test_result": rapid_test_result,
-                "rapid_test_date": it["rapid_test_date"],
-                "rapid_test_date_raw": it["rapid_test_date_raw"],
+                "rapid_test_date": rapid_test_date,
+                "rapid_test_date_raw": rapid_test_date_raw,
                 "ha_subtype": ha_subtype,
                 "gene_pathogenicity": gene_pathogenicity,
                 "gene_test_date": gene_test_date,
@@ -886,12 +916,12 @@ def merge_sources(
                 "final_result": final_result,
                 "zone_designated": it["zone_designated"],
                 "zone_designated_display": it["zone_designated_display"],
-                "zone_lifted_date": it["zone_lifted_date"],
-                "zone_lifted_status": it["zone_lifted_status"],
-                "zone_lifted_display": it["zone_lifted_display"],
-                "zone_lifted_raw": it["zone_lifted_raw"],
+                "zone_lifted_date": zone_lifted_date,
+                "zone_lifted_status": zone_lifted_status,
+                "zone_lifted_display": zone_lifted_display,
+                "zone_lifted_raw": zone_lifted_raw,
                 "pref_raw": p_row,
-                "moe_raw": m_row,
+                "moe_raw": moe_raw_out,
                 "discrepancies": discrepancies,
                 "source_urls": {
                     "pref": pref_url,
@@ -901,6 +931,39 @@ def merge_sources(
                 "manual": None,
             }
         )
+
+    # Principle 2(2), 2(3)(c), 2(4): Carry over previously published numbered cases that vanished completely
+    for p_idx, pc in enumerate(prev_cases):
+        if p_idx in matched_prev_indices:
+            continue
+        p_moe = _parse_case_no_int(pc.get("moe_case_no"))
+        p_mpref = _parse_case_no_int(pc.get("moe_pref_case_no"))
+        p_pref = normalize_compact(pc.get("pref_no"))
+        if p_moe is None and p_mpref is None and not p_pref:
+            # Unnumbered row: never carried over (handled by Principle 5 count warning)
+            continue
+
+        carried = copy.deepcopy(pc)
+        c_missing_sources: list[str] = []
+        if p_pref:
+            c_missing_sources.append("pref")
+        if p_moe is not None or p_mpref is not None:
+            c_missing_sources.append("moe")
+
+        carried["key"] = ""
+        carried["pref_listed"] = False
+        carried["pref_removed"] = False
+        carried["missing_from_source"] = True
+        carried["missing_sources"] = c_missing_sources
+        carried["missing_scope"] = "all"
+        carried["removal_confirmed"] = ""
+        carried["manual"] = None
+        carried["source_urls"] = {
+            "pref": pref_url,
+            "moe_index": MOE_INDEX_URL,
+            "moe_pdf": moe_pdf_url,
+        }
+        records.append(carried)
 
     # Sort deterministically before assigning display keys so suffix numbering is input-order independent
     def _sort_key_pre(rec: dict[str, Any]) -> tuple[Any, ...]:
@@ -974,12 +1037,17 @@ def merge_sources(
         used_keys.add(cand)
         rec["key"] = cand
 
-    # Stateless manual override evaluation (Issues H, I, K):
-    # Every entry in manual_overrides.json is evaluated independently against current records.
+    # Stateless manual override evaluation (Issues H, I, K & Principle 3 removal_confirmed):
+    # Every entry in manual_overrides.json ('cases' and optional 'records') is evaluated independently.
     # Official permanent keys: 'moe:<domestic_no>' (prio 1), 'pref:<pref_no>' (prio 2).
     # Attribute keys: applied ONLY when matching exactly 1 current record (prio 3).
     # Any entry matching 0 or 2+ records is NEVER applied and ALWAYS emits a '要確認' warning on every run.
-    cases_map = manual_overrides.get("cases", {})
+    cases_map: dict[str, Any] = {}
+    if isinstance(manual_overrides.get("records"), dict):
+        cases_map.update(manual_overrides["records"])
+    if isinstance(manual_overrides.get("cases"), dict):
+        cases_map.update(manual_overrides["cases"])
+
     record_candidates: dict[int, list[tuple[int, str, dict[str, Any]]]] = {}
     for k, entry in cases_map.items():
         if not isinstance(entry, dict):
@@ -1002,13 +1070,165 @@ def merge_sources(
 
     for r_idx, cands in sorted(record_candidates.items()):
         cands.sort(key=lambda x: (x[0], x[1]))
-        _, win_k, win_entry = cands[0]
-        records[r_idx]["manual"] = _build_manual_override_obj(win_k, win_entry)
-        for _, unused_k, _ in cands[1:]:
+        rec = records[r_idx]
+
+        # Principle 3: removal_confirmed applies ONLY on official number keys (prio 1/2) when missing_from_source is True
+        if rec["missing_from_source"]:
+            for prio, _, entry in cands:
+                if prio in (1, 2):
+                    rc_text = str(entry.get("removal_confirmed", "") or "").strip()
+                    if rc_text:
+                        rec["removal_confirmed"] = rc_text
+                        if "pref" in rec["missing_sources"]:
+                            rec["pref_removed"] = True
+                        break
+        else:
+            rec["removal_confirmed"] = ""
+
+        # Apply note/links/verified_at using standard priority (entries with removal_confirmed only don't emit empty manual box)
+        note_cands = [
+            c
+            for c in cands
+            if str(c[2].get("note", "") or "").strip()
+            or (isinstance(c[2].get("links"), list) and any(isinstance(lk, dict) and lk.get("url") for lk in c[2]["links"]))
+            or str(c[2].get("verified_at", "") or "").strip()
+        ]
+        if note_cands:
+            _, win_k, win_entry = note_cands[0]
+            rec["manual"] = _build_manual_override_obj(win_k, win_entry)
+            for _, unused_k, _ in note_cands[1:]:
+                _record_warning(
+                    warnings,
+                    f"要確認: 手動注記キー {unused_k} は同一事例（{rec['key']}）により優先度の高いキー {win_k} が適用されたため使用しませんでした。"
+                    f"不要な重複キーを整理してください。",
+                )
+
+    # Principle 2 & 3: Emit '要確認' warnings for every missing_from_source record lacking removal_confirmed
+    def _fmt_case_id_desc(rec: dict[str, Any]) -> str:
+        parts: list[str] = []
+        if rec.get("moe_case_no") is not None:
+            parts.append(f"国内{rec['moe_case_no']}例目")
+        if rec.get("moe_pref_case_no") is not None:
+            parts.append(f"県内{rec['moe_pref_case_no']}例目")
+        if rec.get("pref_no"):
+            parts.append(f"県No.{rec['pref_no']}")
+        return "・".join(parts) if parts else rec.get("key", "")
+
+    for rec in records:
+        if not rec["missing_from_source"] or rec["removal_confirmed"]:
+            continue
+        scope = rec["missing_scope"]
+        id_desc = _fmt_case_id_desc(rec)
+        if scope == "pref":
             _record_warning(
                 warnings,
-                f"要確認: 手動注記キー {unused_k} は同一事例（{records[r_idx]['key']}）により優先度の高いキー {win_k} が適用されたため使用しませんでした。"
-                f"不要な重複キーを整理してください。",
+                f"要確認: 前回まで県公表されていた事例（県No.{rec['pref_no']} / {rec['municipality']} {rec['collection_date']} {rec['species']}）が"
+                f"今回の県資料に見当たりません。確認済みの場合は manual_overrides.json に removal_confirmed を記載してください。",
+            )
+        elif scope == "moe":
+            moe_parts = []
+            if rec.get("moe_case_no") is not None:
+                moe_parts.append(f"国内{rec['moe_case_no']}例目")
+            if rec.get("moe_pref_case_no") is not None:
+                moe_parts.append(f"県内{rec['moe_pref_case_no']}例目")
+            moe_id = "・".join(moe_parts) or id_desc
+            _record_warning(
+                warnings,
+                f"要確認: 前回まで環境省公表されていた事例（{moe_id} / {rec['municipality']} {rec['collection_date']} {rec['species']}）が"
+                f"今回の環境省資料に見当たりません。前回の環境省公表値を保持しています。",
+            )
+        else:
+            _record_warning(
+                warnings,
+                f"要確認: 前回まで公表されていた事例（{id_desc} / {rec['municipality']} {rec['collection_date']} {rec['species']}）が"
+                f"今回の資料に見当たりません。前回の値のまま保持しています。確認済みの場合は manual_overrides.json に removal_confirmed を記載してください。",
+            )
+
+    # Detect & report ANY remaining unmatched (Pref, MOE) rows sharing (municipality_code, collection_date, species)
+    # without conflicting explicit prefectural numbers — including unconfirmed vanished Pref cases (Issues U, X & Principles 3, 4).
+    # Confirmed-removed cases (removal_confirmed set) are explicitly excluded per Principle 3.
+    unmatched_m_by_triple: dict[tuple[str, str, str], list[int]] = {}
+    unmatched_p_by_triple: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for m_idx, m_row in enumerate(moe_rows):
+        if m_idx not in moe_to_pref:
+            tk = (m_row["municipality_code"], m_row["collection_date"], normalize_compact(m_row["species"]))
+            unmatched_m_by_triple.setdefault(tk, []).append(m_idx)
+    for p_idx, p_row in enumerate(pref_rows):
+        if p_idx not in matched_pref_indices:
+            tk = (p_row["municipality_code"], p_row["collection_date"], normalize_compact(p_row["species"]))
+            unmatched_p_by_triple.setdefault(tk, []).append(p_row)
+    for rec in records:
+        if (
+            rec["missing_from_source"]
+            and rec["missing_scope"] == "all"
+            and "pref" in rec["missing_sources"]
+            and rec.get("pref_raw") is not None
+            and not rec["removal_confirmed"]
+        ):
+            p_src = rec["pref_raw"]
+            tk = (
+                str(p_src.get("municipality_code") or rec["municipality_code"]),
+                str(p_src.get("collection_date") or rec["collection_date"]),
+                normalize_compact(p_src.get("species") or rec["species"]),
+            )
+            unmatched_p_by_triple.setdefault(tk, []).append(p_src)
+
+    def _fmt_moe_row_label(m_row: dict[str, Any]) -> str:
+        if m_row.get("moe_case_no") is not None:
+            return f"環境省公表行（国内{m_row['moe_case_no']}例目）"
+        if m_row.get("moe_pref_case_no") is not None:
+            return f"環境省公表行（県内{m_row['moe_pref_case_no']}例目）"
+        return "環境省公表行（未採番）"
+
+    for tk in sorted(set(unmatched_m_by_triple) & set(unmatched_p_by_triple)):
+        m_list = unmatched_m_by_triple[tk]
+        p_list = unmatched_p_by_triple[tk]
+        cand_m = [mi for mi in m_list if any(not _has_conflicting_pref_no(moe_rows[mi], pr) for pr in p_list)]
+        cand_p = [pr for pr in p_list if any(not _has_conflicting_pref_no(moe_rows[mi], pr) for mi in m_list)]
+        if cand_m and cand_p:
+            sample_m = moe_rows[cand_m[0]]
+            reasons: list[str] = []
+            has_count_diff = False
+            has_des_diff = False
+            has_status_diff = False
+            for mi in cand_m:
+                mr = moe_rows[mi]
+                m_st = classify_status(mr, None)
+                m_lift = mr.get("zone_lifted_status") == "解除"
+                m_cnt = mr.get("positive_count")
+                m_des = mr.get("zone_designated") or ""
+                for pr in cand_p:
+                    if _has_conflicting_pref_no(mr, pr):
+                        continue
+                    p_st = classify_status(None, pr)
+                    p_cnt = pr.get("positive_count")
+                    p_des = pr.get("zone_designated") or ""
+                    if m_cnt is not None and p_cnt is not None and m_cnt != p_cnt:
+                        has_count_diff = True
+                    if m_des and p_des and m_des != p_des:
+                        has_des_diff = True
+                    if (m_st == STATUS_NEGATIVE or m_lift) and p_st != STATUS_NEGATIVE:
+                        has_status_diff = True
+            if has_count_diff:
+                reasons.append("羽数不一致")
+            if has_des_diff:
+                reasons.append("指定日不一致")
+            if has_status_diff:
+                reasons.append("状態・解除状況の不一致")
+            if len(cand_m) > 1 or len(cand_p) > 1:
+                reasons.append("複数候補あり")
+            if not reasons:
+                reasons.append("一意に突合不能")
+
+            pref_desc = "・".join(
+                f"県No.{pr['pref_no']}" if pr.get("pref_no") else "県公表行"
+                for pr in cand_p
+            )
+            moe_desc = "・".join(_fmt_moe_row_label(moe_rows[mi]) for mi in cand_m)
+            _record_warning(
+                warnings,
+                f"要確認: 同一事例の可能性あり（{sample_m['municipality']} / {sample_m['collection_date']} / {sample_m['species']}: "
+                f"{pref_desc} と {moe_desc}、{'・'.join(reasons)}のため自動突合を保留しました）",
             )
 
     def _sort_key(rec: dict[str, Any]) -> tuple[Any, ...]:
@@ -1027,21 +1247,28 @@ def merge_sources(
     return records
 
 
-def validate_against_previous(
-    new_cases: list[dict[str, Any]], prev_cases: list[dict[str, Any]]
+def check_unnumbered_row_decreases(
+    pref_data: dict[str, Any],
+    moe_data: dict[str, Any],
+    prev_cases: list[dict[str, Any]],
+    warnings: list[str],
 ) -> None:
-    """Fail-safe check using ONLY:
-      (a) Official published number presence (MOE domestic/pref no & Pref no)
-      (b) Per-source, per-(municipality_code, collection_date, species) unnumbered row counts
-          (allowing unnumbered -> newly numbered promotions).
-    """
+    """Principle 5: Warn (never raise) when per-source, per-(muni, date, species) unnumbered row counts decrease."""
     if not prev_cases:
         return
 
-    def _has_moe_row(c: dict[str, Any]) -> bool:
+    def _has_live_moe_row(c: dict[str, Any]) -> bool:
+        if c.get("missing_from_source") and (
+            c.get("missing_scope") == "all" or "moe" in (c.get("missing_sources") or [])
+        ):
+            return False
         return (c.get("moe_raw") is not None) or (c.get("source_presence") in ("both", "moe"))
 
-    def _has_pref_row(c: dict[str, Any]) -> bool:
+    def _has_live_pref_row(c: dict[str, Any]) -> bool:
+        if c.get("missing_from_source") and (
+            c.get("missing_scope") == "all" or "pref" in (c.get("missing_sources") or [])
+        ):
+            return False
         return (c.get("pref_raw") is not None) or (c.get("source_presence") in ("both", "pref"))
 
     def _row_triple(c: dict[str, Any], raw_key: str) -> tuple[str, str, str]:
@@ -1053,343 +1280,85 @@ def validate_against_previous(
             normalize_compact(src.get("species")),
         )
 
-    def _pref_no_key(val: Any) -> int | str | None:
-        s = normalize_compact(val)
-        if not s:
-            return None
-        n = _parse_case_no_int(s)
-        return n if n is not None else s
-
-    prev_moe_cases = [c for c in prev_cases if _has_moe_row(c)]
-    new_moe_cases = [c for c in new_cases if _has_moe_row(c)]
-    prev_pref_cases = [c for c in prev_cases if _has_pref_row(c)]
-    new_pref_cases = [c for c in new_cases if _has_pref_row(c)]
-
-    new_moe_nos: set[int] = set()
-    new_moe_no_counts: dict[int, int] = {}
-    new_moe_pref_nos: set[int] = set()
-    new_moe_by_mno: dict[int, list[int]] = {}
-    new_moe_by_mpref: dict[int, list[int]] = {}
-    for ni, c in enumerate(new_moe_cases):
-        mno = _parse_case_no_int(c.get("moe_case_no"))
-        if mno is not None:
-            new_moe_nos.add(mno)
-            new_moe_no_counts[mno] = new_moe_no_counts.get(mno, 0) + 1
-            new_moe_by_mno.setdefault(mno, []).append(ni)
-        mpno = _parse_case_no_int(c.get("moe_pref_case_no"))
-        if mpno is not None:
-            new_moe_pref_nos.add(mpno)
-            new_moe_by_mpref.setdefault(mpno, []).append(ni)
-
-    new_pref_nos = {
-        k for c in new_pref_cases if (k := _pref_no_key(c.get("pref_no"))) is not None
-    }
-
-    def _is_neg_or_lifted(c: dict[str, Any]) -> bool:
-        return (
-            c.get("status") == STATUS_NEGATIVE
-            or c.get("zone_lifted_status") == "解除"
-        )
-
-    def _is_moe_only_neg_or_lifted(ni: int) -> bool:
-        nc = new_moe_cases[ni]
-        return nc.get("source_presence") == "moe" and _is_neg_or_lifted(nc)
-
-    def _extract_zone_designated(c: dict[str, Any], raw_key: str) -> str:
-        raw = c.get(raw_key)
-        if isinstance(raw, dict) and raw.get("zone_designated"):
-            return str(raw["zone_designated"])
-        return str(c.get("zone_designated") or "")
-
-    def _extract_sample_type(c: dict[str, Any], raw_key: str) -> str:
-        raw = c.get(raw_key)
-        if isinstance(raw, dict) and raw.get("sample_type"):
-            return normalize_compact(raw["sample_type"])
-        return normalize_compact(c.get("sample_type") or "")
-
-    def _explainer_attrs_compatible(
-        prev_case: dict[str, Any], new_case: dict[str, Any], prev_raw_key: str
-    ) -> bool:
-        p_des = _extract_zone_designated(prev_case, prev_raw_key)
-        n_des = _extract_zone_designated(new_case, "moe_raw")
-        if p_des and n_des and p_des != n_des:
-            return False
-        p_st = _extract_sample_type(prev_case, prev_raw_key)
-        n_st = _extract_sample_type(new_case, "moe_raw")
-        if p_st and n_st and p_st != n_st:
-            return False
-        return True
-
-    # Reserve pre-existing unnumbered negative/lifted MOE rows so they can NEVER be reused
-    # to explain a different vanished numbered case (Issue V).
-    reserved_existing_neg_lifted_indices: set[int] = set()
-    prev_existing_neg_lifted_unnum = [
-        pc
-        for pc in prev_moe_cases
-        if _parse_case_no_int(pc.get("moe_case_no")) is None
-        and _parse_case_no_int(pc.get("moe_pref_case_no")) is None
-        and _is_neg_or_lifted(pc)
-    ]
-    # Pass 1: exact (triple, zone_designated, sample_type) match
-    unmatched_prev_neg: list[dict[str, Any]] = []
-    for pc in prev_existing_neg_lifted_unnum:
-        p_triple = _row_triple(pc, "moe_raw")
-        p_des = _extract_zone_designated(pc, "moe_raw")
-        p_st = _extract_sample_type(pc, "moe_raw")
-        matched_ni: int | None = None
-        for ni, nc in enumerate(new_moe_cases):
-            if ni in reserved_existing_neg_lifted_indices:
-                continue
-            if (
-                _parse_case_no_int(nc.get("moe_case_no")) is not None
-                or _parse_case_no_int(nc.get("moe_pref_case_no")) is not None
-            ):
-                continue
-            if not _is_neg_or_lifted(nc):
-                continue
-            if (
-                _row_triple(nc, "moe_raw") == p_triple
-                and _extract_zone_designated(nc, "moe_raw") == p_des
-                and _extract_sample_type(nc, "moe_raw") == p_st
-            ):
-                matched_ni = ni
-                break
-        if matched_ni is not None:
-            reserved_existing_neg_lifted_indices.add(matched_ni)
-        else:
-            unmatched_prev_neg.append(pc)
-    # Pass 2: fallback same-triple match for any remaining pre-existing neg/lifted unnumbered row
-    for pc in unmatched_prev_neg:
-        p_triple = _row_triple(pc, "moe_raw")
-        for ni, nc in enumerate(new_moe_cases):
-            if ni in reserved_existing_neg_lifted_indices:
-                continue
-            if (
-                _parse_case_no_int(nc.get("moe_case_no")) is not None
-                or _parse_case_no_int(nc.get("moe_pref_case_no")) is not None
-            ):
-                continue
-            if not _is_neg_or_lifted(nc):
-                continue
-            if _row_triple(nc, "moe_raw") == p_triple:
-                reserved_existing_neg_lifted_indices.add(ni)
-                break
-
-    # Track 1-row = 1-vanished-case consumption of negative/lifted MOE explainer rows (Issues P, Q, T, V)
-    used_explainer_indices: set[int] = set()
-    # Unnumbered MOE rows consumed to explain vanished NUMBERED MOE cases cannot also count toward
-    # preserving previous unnumbered MOE row counts (Issue V: strict 1-row-1-role).
-    used_for_numbered_moe_indices: set[int] = set()
-
-    # (a) Independently verify every previously published official number per previous case:
-    #     moe_case_no (domestic), moe_pref_case_no (MOE prefectural), and pref_no (Pref table).
-    #     A single unmatched MOE-only negative/lifted row may explain at most ONE vanished previous case
-    #     (covering that same case's domestic, MOE-pref, and pref numbers together, but never another case).
-    for pc in prev_cases:
-        has_moe = _has_moe_row(pc)
-        has_pref = _has_pref_row(pc)
-        p_moe = _parse_case_no_int(pc.get("moe_case_no")) if has_moe else None
-        p_mpref = _parse_case_no_int(pc.get("moe_pref_case_no")) if has_moe else None
-        p_pno_key = _pref_no_key(pc.get("pref_no")) if has_pref else None
-        p_pno_int = p_pno_key if isinstance(p_pno_key, int) else None
-        prev_was_numbered_moe = (p_moe is not None) or (p_mpref is not None)
-
-        assigned_explainer: int | None = None
-
-        def _claim_unnumbered_explainer(triple: tuple[str, str, str], prev_raw_key: str) -> int | None:
-            nonlocal assigned_explainer
-            if assigned_explainer is not None:
-                nc = new_moe_cases[assigned_explainer]
-                if (
-                    assigned_explainer not in reserved_existing_neg_lifted_indices
-                    and _is_moe_only_neg_or_lifted(assigned_explainer)
-                    and _parse_case_no_int(nc.get("moe_case_no")) is None
-                    and _parse_case_no_int(nc.get("moe_pref_case_no")) is None
-                    and _row_triple(nc, "moe_raw") == triple
-                    and _explainer_attrs_compatible(pc, nc, prev_raw_key)
-                ):
-                    if prev_was_numbered_moe:
-                        used_for_numbered_moe_indices.add(assigned_explainer)
-                    return assigned_explainer
-            for ni, nc in enumerate(new_moe_cases):
-                if ni in used_explainer_indices or ni in reserved_existing_neg_lifted_indices:
-                    continue
-                if not _is_moe_only_neg_or_lifted(ni):
-                    continue
-                if (
-                    _parse_case_no_int(nc.get("moe_case_no")) is not None
-                    or _parse_case_no_int(nc.get("moe_pref_case_no")) is not None
-                ):
-                    continue
-                if _row_triple(nc, "moe_raw") == triple and _explainer_attrs_compatible(pc, nc, prev_raw_key):
-                    assigned_explainer = ni
-                    used_explainer_indices.add(ni)
-                    if prev_was_numbered_moe:
-                        used_for_numbered_moe_indices.add(ni)
-                    return ni
-            return None
-
-        # (a-1a) Previously published MOE domestic case number (moe_case_no) — independent check (Issue T)
-        if p_moe is not None and p_moe not in new_moe_nos:
-            explained_moe = False
-            # (O) Duplicate domestic number typo correction on the same moe_pref_case_no
-            if p_mpref is not None:
-                for ni in new_moe_by_mpref.get(p_mpref, []):
-                    nc_mno = _parse_case_no_int(new_moe_cases[ni].get("moe_case_no"))
-                    if (
-                        nc_mno is not None
-                        and nc_mno != p_moe
-                        and new_moe_no_counts.get(nc_mno, 0) >= 2
-                    ):
-                        explained_moe = True
-                        break
-            # (P) Same moe_pref_case_no turned negative or lifted
-            if not explained_moe and p_mpref is not None:
-                for ni in new_moe_by_mpref.get(p_mpref, []):
-                    if (ni not in used_explainer_indices or ni == assigned_explainer) and _is_neg_or_lifted(
-                        new_moe_cases[ni]
-                    ):
-                        assigned_explainer = ni
-                        used_explainer_indices.add(ni)
-                        explained_moe = True
-                        break
-            # (P, V) Newly negative/lifted unmatched, unused unnumbered MOE row with compatible attributes
-            if not explained_moe:
-                if _claim_unnumbered_explainer(_row_triple(pc, "moe_raw"), "moe_raw") is not None:
-                    explained_moe = True
-            if not explained_moe:
-                raise ValueError(
-                    f"既出の環境省公表番号（国内{p_moe}例目 {pc.get('municipality')} {pc.get('species')}）が新データの環境省公表行から消失しました"
-                )
-
-        # (a-1b) Previously published MOE prefectural case number (moe_pref_case_no) — independent check (Issue T)
-        if p_mpref is not None and p_mpref not in new_moe_pref_nos:
-            explained_mpref = False
-            if p_moe is not None:
-                for ni in new_moe_by_mno.get(p_moe, []):
-                    if (ni not in used_explainer_indices or ni == assigned_explainer) and _is_neg_or_lifted(
-                        new_moe_cases[ni]
-                    ):
-                        assigned_explainer = ni
-                        used_explainer_indices.add(ni)
-                        explained_mpref = True
-                        break
-            if not explained_mpref:
-                if _claim_unnumbered_explainer(_row_triple(pc, "moe_raw"), "moe_raw") is not None:
-                    explained_mpref = True
-            if not explained_mpref:
-                raise ValueError(
-                    f"既出の環境省公表番号（県内{p_mpref}例目 {pc.get('municipality')} {pc.get('species')}）が新データの環境省公表行から消失しました"
-                )
-
-        # (a-2) Previously published Pref number (pref_no) must still exist in current Pref rows,
-        #       UNLESS explained by an unmatched ('source_presence == "moe"') negative/lifted MOE row
-        #       consumed strictly 1-to-1 for this previous case (Issues P, Q, V).
-        if p_pno_key is not None and p_pno_key not in new_pref_nos:
-            explained_pref = False
-            if assigned_explainer is not None and _is_moe_only_neg_or_lifted(assigned_explainer):
-                explained_pref = True
-            if not explained_pref:
-                for ni, nc in enumerate(new_moe_cases):
-                    if ni in used_explainer_indices:
-                        continue
-                    if not _is_moe_only_neg_or_lifted(ni):
-                        continue
-                    nc_mno = _parse_case_no_int(nc.get("moe_case_no"))
-                    nc_mpno = _parse_case_no_int(nc.get("moe_pref_case_no"))
-                    if (
-                        (p_pno_int is not None and nc_mpno == p_pno_int)
-                        or (p_mpref is not None and nc_mpno == p_mpref)
-                        or (p_moe is not None and nc_mno == p_moe)
-                    ):
-                        assigned_explainer = ni
-                        used_explainer_indices.add(ni)
-                        explained_pref = True
-                        break
-            if not explained_pref and p_moe is None and p_mpref is None:
-                if _claim_unnumbered_explainer(_row_triple(pc, "pref_raw"), "pref_raw") is not None:
-                    explained_pref = True
-            if not explained_pref:
-                raise ValueError(
-                    f"既出の県公表事例（No.{pc.get('pref_no')} {pc.get('municipality')} {pc.get('collection_date')} {pc.get('species')}）が陰性化していないのに県公表データから消失しました"
-                )
-
-    # (b-1) Unnumbered MOE rows: count per (municipality_code, collection_date, species),
-    #       crediting newly numbered MOE rows in the same triple as promotions (Issue R),
-    #       and EXCLUDING unnumbered rows already consumed to explain vanished numbered MOE cases (Issue V).
     prev_moe_nos = {
-        n for c in prev_moe_cases if (n := _parse_case_no_int(c.get("moe_case_no"))) is not None
+        n for c in prev_cases if (n := _parse_case_no_int(c.get("moe_case_no"))) is not None
     }
     prev_moe_pref_nos = {
-        n
-        for c in prev_moe_cases
-        if (n := _parse_case_no_int(c.get("moe_pref_case_no"))) is not None
+        n for c in prev_cases if (n := _parse_case_no_int(c.get("moe_pref_case_no"))) is not None
     }
 
     prev_moe_unnum: dict[tuple[str, str, str], int] = {}
-    for pc in prev_moe_cases:
+    for pc in prev_cases:
         if (
-            _parse_case_no_int(pc.get("moe_case_no")) is None
+            _has_live_moe_row(pc)
+            and _parse_case_no_int(pc.get("moe_case_no")) is None
             and _parse_case_no_int(pc.get("moe_pref_case_no")) is None
         ):
             tk = _row_triple(pc, "moe_raw")
             prev_moe_unnum[tk] = prev_moe_unnum.get(tk, 0) + 1
 
-    cur_moe_unnum: dict[tuple[str, str, str], int] = {}
-    moe_promoted: dict[tuple[str, str, str], int] = {}
-    for ni, nc in enumerate(new_moe_cases):
-        n_moe = _parse_case_no_int(nc.get("moe_case_no"))
-        n_mpref = _parse_case_no_int(nc.get("moe_pref_case_no"))
-        tk = _row_triple(nc, "moe_raw")
-        if n_moe is None and n_mpref is None:
-            if ni in used_for_numbered_moe_indices:
-                continue
-            cur_moe_unnum[tk] = cur_moe_unnum.get(tk, 0) + 1
-        else:
-            is_newly_numbered = (n_moe is not None and n_moe not in prev_moe_nos) or (
-                n_mpref is not None and n_mpref not in prev_moe_pref_nos
+    if prev_moe_unnum:
+        cur_moe_unnum: dict[tuple[str, str, str], int] = {}
+        moe_promoted: dict[tuple[str, str, str], int] = {}
+        for m_row in moe_data.get("iwate_rows", []):
+            n_moe = _parse_case_no_int(m_row.get("moe_case_no"))
+            n_mpref = _parse_case_no_int(m_row.get("moe_pref_case_no"))
+            tk = (
+                str(m_row.get("municipality_code") or ""),
+                str(m_row.get("collection_date") or ""),
+                normalize_compact(m_row.get("species")),
             )
-            if is_newly_numbered:
-                moe_promoted[tk] = moe_promoted.get(tk, 0) + 1
+            if n_moe is None and n_mpref is None:
+                cur_moe_unnum[tk] = cur_moe_unnum.get(tk, 0) + 1
+            else:
+                is_newly_numbered = (n_moe is not None and n_moe not in prev_moe_nos) or (
+                    n_mpref is not None and n_mpref not in prev_moe_pref_nos
+                )
+                if is_newly_numbered:
+                    moe_promoted[tk] = moe_promoted.get(tk, 0) + 1
 
-    for tk, prev_cnt in prev_moe_unnum.items():
-        cur_cnt = cur_moe_unnum.get(tk, 0)
-        prom_cnt = moe_promoted.get(tk, 0)
-        if cur_cnt + prom_cnt < prev_cnt:
-            muni_name = IWATE_MUNICIPALITIES.get(tk[0], tk[0])
-            raise ValueError(
-                f"環境省公表の無番号行が欠損しました（{muni_name} {tk[1]} {tk[2]}: 前回{prev_cnt}件 -> 今回{cur_cnt}件・新規採番{prom_cnt}件）"
-            )
+        for tk, prev_cnt in sorted(prev_moe_unnum.items()):
+            cur_cnt = cur_moe_unnum.get(tk, 0)
+            prom_cnt = moe_promoted.get(tk, 0)
+            if cur_cnt + prom_cnt < prev_cnt:
+                muni_name = IWATE_MUNICIPALITIES.get(tk[0], tk[0])
+                _record_warning(
+                    warnings,
+                    f"要確認: 環境省公表の無番号行が前回より減少しました（{muni_name} {tk[1]} {tk[2]}: 前回{prev_cnt}件 -> 今回{cur_cnt}件・新規採番{prom_cnt}件）",
+                )
 
-    # (b-2) Unnumbered Pref rows (if any): count per (municipality_code, collection_date, species),
-    #       crediting newly numbered Pref rows in the same triple as promotions.
     prev_pref_nos = {
-        k for c in prev_pref_cases if (k := _pref_no_key(c.get("pref_no"))) is not None
+        k for c in prev_cases if (k := _pref_no_key(c.get("pref_no"))) is not None
     }
     prev_pref_unnum: dict[tuple[str, str, str], int] = {}
-    for pc in prev_pref_cases:
-        if _pref_no_key(pc.get("pref_no")) is None:
+    for pc in prev_cases:
+        if _has_live_pref_row(pc) and _pref_no_key(pc.get("pref_no")) is None:
             tk = _row_triple(pc, "pref_raw")
             prev_pref_unnum[tk] = prev_pref_unnum.get(tk, 0) + 1
 
     if prev_pref_unnum:
         cur_pref_unnum: dict[tuple[str, str, str], int] = {}
         pref_promoted: dict[tuple[str, str, str], int] = {}
-        for nc in new_pref_cases:
-            k = _pref_no_key(nc.get("pref_no"))
-            tk = _row_triple(nc, "pref_raw")
+        for p_row in pref_data.get("rows", []):
+            k = _pref_no_key(p_row.get("pref_no"))
+            tk = (
+                str(p_row.get("municipality_code") or ""),
+                str(p_row.get("collection_date") or ""),
+                normalize_compact(p_row.get("species")),
+            )
             if k is None:
                 cur_pref_unnum[tk] = cur_pref_unnum.get(tk, 0) + 1
             elif k not in prev_pref_nos:
                 pref_promoted[tk] = pref_promoted.get(tk, 0) + 1
 
-        for tk, prev_cnt in prev_pref_unnum.items():
+        for tk, prev_cnt in sorted(prev_pref_unnum.items()):
             cur_cnt = cur_pref_unnum.get(tk, 0)
             prom_cnt = pref_promoted.get(tk, 0)
             if cur_cnt + prom_cnt < prev_cnt:
                 muni_name = IWATE_MUNICIPALITIES.get(tk[0], tk[0])
-                raise ValueError(
-                    f"県公表の無番号行が欠損しました（{muni_name} {tk[1]} {tk[2]}: 前回{prev_cnt}件 -> 今回{cur_cnt}件・新規採番{prom_cnt}件）"
+                _record_warning(
+                    warnings,
+                    f"要確認: 県公表の無番号行が前回より減少しました（{muni_name} {tk[1]} {tk[2]}: 前回{prev_cnt}件 -> 今回{cur_cnt}件・新規採番{prom_cnt}件）",
                 )
 
 
@@ -1536,12 +1505,12 @@ def run_monitor(
         moe_pdf_bytes, source_pdf_url=moe_pdf_url, as_of_label=moe_as_of_label
     )
 
-    # 4. Merge & validate fail-safe invariants
+    # 4. Merge & check unnumbered row decreases (Principles 1-5; acquisition/format fail-safes already enforced above)
     warnings: list[str] = []
     cases = merge_sources(
         pref_data, moe_data, prev_cases, manual_overrides, warnings_out=warnings
     )
-    validate_against_previous(cases, prev_cases)
+    check_unnumbered_row_decreases(pref_data, moe_data, prev_cases, warnings)
 
     # 5. Build summary & metadata
     confirmed_cnt = sum(1 for c in cases if c["status"] == STATUS_CONFIRMED)
