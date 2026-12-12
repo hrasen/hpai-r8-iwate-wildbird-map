@@ -21,8 +21,8 @@
       "listed_municipalities": 1
     },
     "warnings": [],
-    "updated_at": "2026-12-12T13:01:17+09:00",
-    "checked_at": "2026-12-12T13:04:42+09:00"
+    "updated_at": "2026-12-12T13:24:26+09:00",
+    "checked_at": "2026-12-12T13:24:28+09:00"
   },
   "cases": [
     {
@@ -35,6 +35,7 @@
       "municipality_code": "03201",
       "species": "オオハクチョウ",
       "sample_type": "衰弱野鳥",
+      "is_non_bird_sample": false,
       "is_rare_species": false,
       "rare_species_raw": "ー",
       "positive_count": 1,
@@ -94,6 +95,7 @@
         "municipality": "盛岡市",
         "municipality_code": "03201",
         "sample_type": "衰弱野鳥",
+        "is_non_bird_sample": false,
         "species_raw": "オオハクチョウ",
         "species": "オオハクチョウ",
         "rare_species_raw": "ー",

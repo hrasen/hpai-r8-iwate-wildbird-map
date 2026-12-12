@@ -1591,9 +1591,31 @@ function formatRareSpecies(d) {
   return '未公表';
 }
 
+function isNonBirdSample(d) {
+  if (typeof d.is_non_bird_sample === 'boolean') return d.is_non_bird_sample;
+  const st = String(d.sample_type || '');
+  return ['環境試料', '環境水', '水', '糞便', 'ふん便', 'フン'].some(kw => st.includes(kw));
+}
+
+function formatPositiveCountLabel(d) {
+  return isNonBirdSample(d) ? '検体数・検出数' : '陽性羽数';
+}
+
+function formatPositiveCountValue(d) {
+  if (isNonBirdSample(d)) {
+    const raw = String(d.positive_count_raw || '').trim();
+    if (raw) {
+      return /^\d+$/.test(raw) ? `${raw}検体` : raw;
+    }
+    return d.positive_count != null ? `${d.positive_count}検体` : '未公表';
+  }
+  return d.positive_count != null ? `${d.positive_count}羽` : (d.positive_count_raw || '未公表');
+}
+
 function buildCasePopupHtml(d) {
   const rareText = formatRareSpecies(d);
-  const countText = d.positive_count != null ? `${d.positive_count}羽` : (d.positive_count_raw || '未公表');
+  const countLabel = formatPositiveCountLabel(d);
+  const countText = formatPositiveCountValue(d);
   const prefLink = d.source_urls && d.source_urls.pref
     ? `<a href="${escHtml(d.source_urls.pref)}" target="_blank" rel="noopener">岩手県ページ</a>` : '';
   const moeLink = d.source_urls && d.source_urls.moe_pdf
@@ -1602,7 +1624,7 @@ function buildCasePopupHtml(d) {
   return `<div class="popup">
     <div class="popup-title">${escHtml(formatCaseTitle(d))} ${statusBadgeHtml(d.status, d.status_label)}</div>
     <div>回収日: ${escHtml(d.collection_date)}（${escHtml(d.collection_date_display)}）</div>
-    <div>検体: ${escHtml(d.sample_type || '未公表')} ／ 陽性羽数: ${escHtml(countText)} ／ 希少種: ${escHtml(rareText)}</div>
+    <div>検体: ${escHtml(d.sample_type || '未公表')} ／ ${escHtml(countLabel)}: ${escHtml(countText)} ／ 希少種: ${escHtml(rareText)}</div>
     <div>簡易検査: ${escHtml(formatRapidDetail(d))}</div>
     <div>遺伝子検査: ${escHtml(formatGeneDetail(d))}</div>
     <div>最終判定: ${escHtml(formatFinalDetail(d))}</div>
@@ -1618,7 +1640,8 @@ function showDetail(d) {
   const el = document.getElementById('detail');
   el.style.display = 'block';
   const rareText = formatRareSpecies(d);
-  const countText = d.positive_count != null ? `${d.positive_count}羽` : (d.positive_count_raw || '未公表');
+  const countLabel = formatPositiveCountLabel(d);
+  const countText = formatPositiveCountValue(d);
   const prefUrl = (d.source_urls && d.source_urls.pref) || '';
   const moePdfUrl = (d.source_urls && d.source_urls.moe_pdf) || '';
   const moeIdxUrl = (d.source_urls && d.source_urls.moe_index) || '';
@@ -1634,7 +1657,7 @@ function showDetail(d) {
       <dt>種名</dt><dd>${escHtml(d.species)}</dd>
       <dt>検体の種類</dt><dd>${escHtml(d.sample_type || '未公表')}</dd>
       <dt>国内希少種</dt><dd>${escHtml(rareText)}</dd>
-      <dt>陽性羽数</dt><dd>${escHtml(countText)}</dd>
+      <dt>${escHtml(countLabel)}</dt><dd>${escHtml(countText)}</dd>
       <dt>簡易検査</dt><dd>${escHtml(formatRapidDetail(d))}</dd>
       <dt>遺伝子検査</dt><dd>${escHtml(formatGeneDetail(d))}</dd>
       <dt>病原性・最終判定</dt><dd>${escHtml(formatFinalDetail(d))}</dd>
@@ -1712,13 +1735,18 @@ function renderTable() {
   }
   tb.innerHTML = DATA.map(d => {
     const summaryResult = d.final_result || (d.pref_raw && d.pref_raw.pathogenicity_result) || d.rapid_test_result || '未公表';
+    const countLabel = formatPositiveCountLabel(d);
+    const countVal = formatPositiveCountValue(d);
+    const countSub = countVal && countVal !== '未公表'
+      ? `<span class="sub-note">${escHtml(countLabel)}: ${escHtml(countVal)}</span>`
+      : '';
     const muniSub = (d.discrepancies && d.discrepancies.municipality)
       ? `<span class="sub-note">県公表: ${escHtml(d.discrepancies.municipality.pref)} / 環境省公表: ${escHtml(d.discrepancies.municipality.moe)}</span>`
       : '';
     return `<tr data-key="${escHtml(d.key)}">
       <td>${escHtml(d.collection_date_display)}</td>
       <td>${escHtml(d.municipality)}${muniSub}</td>
-      <td>${escHtml(d.species)}</td>
+      <td>${escHtml(d.species)}${countSub}</td>
       <td>${statusBadgeHtml(d.status, d.status_label)}</td>
       <td class="col-hide-mobile">${escHtml(summaryResult)}</td>
     </tr>`;

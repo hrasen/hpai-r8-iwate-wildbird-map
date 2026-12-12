@@ -17,6 +17,7 @@ from common import (
     SEASON_START_YEAR,
     format_month_day,
     is_empty_or_dash,
+    is_non_bird_sample_type,
     normalize_compact,
     normalize_municipality,
     normalize_text,
@@ -38,23 +39,6 @@ IWATE_EXPECTED_HEADERS = (
     "病原性検査結果",
     "監視重点区域",
 )
-
-# Sample types where species is legitimately not applicable (e.g., environmental water, feces)
-SPECIES_OPTIONAL_SAMPLE_KEYWORDS = (
-    "環境試料",
-    "環境水",
-    "水",
-    "糞便",
-    "ふん便",
-    "フン",
-)
-
-
-def _is_species_optional_sample_type(sample_type: str) -> bool:
-    if not sample_type:
-        return False
-    return any(kw in sample_type for kw in SPECIES_OPTIONAL_SAMPLE_KEYWORDS)
-
 
 def _is_dash_only(text: str | None) -> bool:
     s = normalize_compact(text)
@@ -468,7 +452,7 @@ def parse_moe_pdf(
                             f"環境省PDF {page_idx}ページ目の岩手県行で市町村が空欄または解析不能です: {cells!r}"
                         )
                     if is_empty_or_dash(species_raw):
-                        if _is_species_optional_sample_type(sample_type) and _is_dash_only(species_raw):
+                        if is_non_bird_sample_type(sample_type) and _is_dash_only(species_raw):
                             species = f"該当なし（{sample_type}）"
                         else:
                             raise ValueError(
@@ -496,7 +480,11 @@ def parse_moe_pdf(
                     rare_raw = normalize_compact(cells[active_col_map["rare_species"]])
                     is_rare = _parse_rare_species(rare_raw)
 
-                    pos_raw = normalize_text(cells[active_col_map["positive_count"]])
+                    pos_raw = (
+                        normalize_compact(cells[active_col_map["positive_count"]])
+                        .replace("(", "（")
+                        .replace(")", "）")
+                    )
                     pos_count = parse_positive_count(pos_raw)
 
                     rapid_res = cells[active_col_map["rapid_result"]]
@@ -547,6 +535,7 @@ def parse_moe_pdf(
                             "municipality": municipality,
                             "municipality_code": municipality_code,
                             "sample_type": sample_type,
+                            "is_non_bird_sample": is_non_bird_sample_type(sample_type),
                             "species_raw": species_raw,
                             "species": species,
                             "rare_species_raw": rare_raw,

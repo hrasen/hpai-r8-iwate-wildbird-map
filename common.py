@@ -32,6 +32,16 @@ SEASON_START_YEAR = 2026
 
 DASH_CHARS = {"ー", "―", "—", "−", "-", "─", "ｰ", "－", "–", "‐"}
 
+# Non-bird specimen keywords (shared across species-optional parsing and display unit handling)
+NON_BIRD_SAMPLE_KEYWORDS = (
+    "環境試料",
+    "環境水",
+    "水",
+    "糞便",
+    "ふん便",
+    "フン",
+)
+
 STATUS_CONFIRMED = "confirmed"
 STATUS_PENDING = "pending"
 STATUS_NEGATIVE = "negative"
@@ -145,6 +155,14 @@ def is_empty_or_dash(text: str | None) -> bool:
     if not s:
         return True
     return all(ch in DASH_CHARS for ch in s)
+
+
+def is_non_bird_sample_type(sample_type: str | None) -> bool:
+    """Return True if sample_type denotes a non-bird specimen (e.g. environmental water, feces)."""
+    s = normalize_compact(sample_type)
+    if not s:
+        return False
+    return any(kw in s for kw in NON_BIRD_SAMPLE_KEYWORDS)
 
 
 def normalize_municipality(raw: str) -> tuple[str, str]:

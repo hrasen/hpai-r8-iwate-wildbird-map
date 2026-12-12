@@ -134,6 +134,51 @@ function buildDiscrepancyFixture() {
   return tmpFile;
 }
 
+// Build a synthetic fixture with an environmental water sample (Takizawa) + wildbird (Morioka) for REVIEW7 W
+function buildEnvWaterFixture() {
+  const baseCase = jsonData.cases[0];
+  const birdCase = {
+    ...baseCase,
+    is_non_bird_sample: false,
+  };
+  const envWaterCase = {
+    ...baseCase,
+    key: 'moe:66',
+    status: 'confirmed',
+    status_label: '高病原性確定',
+    collection_date: '2026-11-02',
+    collection_date_display: '11月2日',
+    municipality: '滝沢市',
+    municipality_code: '03216',
+    species: '該当なし（環境試料(水)）',
+    sample_type: '環境試料(水)',
+    is_non_bird_sample: true,
+    is_rare_species: false,
+    rare_species_raw: 'ー',
+    positive_count: 1,
+    positive_count_raw: '6検体（うち1検体で検出）',
+    moe_case_no: 66,
+    moe_case_no_raw: '66例目',
+    moe_pref_case_no: 1,
+    moe_pref_case_no_raw: '1例目',
+    pref_no: '',
+    pref_listed: false,
+    pref_removed: false,
+    source_presence: 'moe',
+    pref_raw: null,
+    final_result: 'H5亜型高病原性（NA亜型確定不可）',
+    discrepancies: {},
+  };
+  const dataJs = 'const DATA = ' + JSON.stringify([envWaterCase, birdCase]).replace(/<\//g, '<\\/') + ';';
+  const fixtureHtml = html.replace(
+    /\/\* DATA_START \*\/[\s\S]*?\/\* DATA_END \*\//,
+    `/* DATA_START */\n${dataJs}\n/* DATA_END */`
+  );
+  const tmpFile = path.join(os.tmpdir(), `iwate-envwater-fixture-${Date.now()}.html`);
+  fs.writeFileSync(tmpFile, fixtureHtml, 'utf8');
+  return tmpFile;
+}
+
 const VIEWPORTS = [
   { name: 'pc-1280x800', w: 1280, h: 800, touch: false },
   { name: 'ipad-portrait', w: 820, h: 1180, touch: true },
@@ -150,6 +195,7 @@ const VIEWPORTS = [
   const browser = await chromium.launch({ headless: true });
   const multiFixture = buildMultiCaseFixture();
   const discFixture = buildDiscrepancyFixture();
+  const envWaterFixture = buildEnvWaterFixture();
 
   try {
     const targetUrl = pathToFileURL(htmlPath).href;
@@ -350,11 +396,53 @@ const VIEWPORTS = [
     console.log('[PASS] Chromium discrepancy/rare-species/summary fixture: DOM renders 県公表/環境省公表, 未公表, and 陰性のみ 1市町村');
     await discCtx.close();
 
+    // REVIEW7 W: Environmental water sample count label & raw value (no '羽' / '陽性羽数') vs wildbird ('陽性羽数' / '1羽')
+    const envCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false });
+    const envPage = await envCtx.newPage();
+    const envErrors = [];
+    envPage.on('pageerror', e => envErrors.push(e.message));
+    envPage.on('console', m => { if (m.type() === 'error') envErrors.push(m.text()); });
+
+    await envPage.goto(pathToFileURL(envWaterFixture).href, { waitUntil: 'domcontentloaded' });
+    await envPage.waitForFunction(() => document.querySelectorAll('#map svg path.leaflet-interactive').length === 33);
+    await envPage.waitForTimeout(300);
+
+    const takizawaRowText = await envPage.locator('#table tbody tr[data-key="moe:66"]').innerText();
+    assert(takizawaRowText.includes('検体数・検出数'), `W Chromium table missing '検体数・検出数': ${takizawaRowText}`);
+    assert(takizawaRowText.includes('6検体（うち1検体で検出）'), `W Chromium table missing raw count: ${takizawaRowText}`);
+    assert(!takizawaRowText.includes('1羽') && !takizawaRowText.includes('陽性羽数'), `W Chromium table leaked bird unit: ${takizawaRowText}`);
+
+    const moriokaRowText = await envPage.locator(`#table tbody tr[data-key="${jsonData.cases[0].key}"]`).innerText();
+    assert(moriokaRowText.includes('陽性羽数') && moriokaRowText.includes('1羽'), `W Chromium Morioka row mismatch: ${moriokaRowText}`);
+
+    await envPage.locator('#table tbody tr[data-key="moe:66"]').click();
+    await envPage.waitForTimeout(250);
+    const envPopupText = await envPage.locator('#map .leaflet-popup .leaflet-popup-content-wrapper').innerText();
+    const envDetailText = await envPage.locator('#detail').innerText();
+    for (const [label, txt] of [['popup', envPopupText], ['detail', envDetailText]]) {
+      assert(txt.includes('検体数・検出数'), `W Chromium ${label} missing '検体数・検出数': ${txt}`);
+      assert(txt.includes('6検体（うち1検体で検出）'), `W Chromium ${label} missing raw count: ${txt}`);
+      assert(!txt.includes('1羽') && !txt.includes('陽性羽数'), `W Chromium ${label} leaked bird unit: ${txt}`);
+    }
+
+    await envPage.locator(`#table tbody tr[data-key="${jsonData.cases[0].key}"]`).click();
+    await envPage.waitForTimeout(250);
+    const birdPopupText = await envPage.locator('#map .leaflet-popup .leaflet-popup-content-wrapper').innerText();
+    const birdDetailText = await envPage.locator('#detail').innerText();
+    for (const [label, txt] of [['popup', birdPopupText], ['detail', birdDetailText]]) {
+      assert(txt.includes('陽性羽数') && txt.includes('1羽'), `W Chromium Morioka ${label} missing bird unit: ${txt}`);
+    }
+
+    assert.deepStrictEqual(envErrors, [], `Env water fixture errors: ${envErrors.join('; ')}`);
+    console.log('[PASS] Chromium REVIEW7 W fixture: Takizawa env water shows 検体数・検出数 / 6検体（うち1検体で検出） (no 1羽/陽性羽数); Morioka shows 陽性羽数 / 1羽');
+    await envCtx.close();
+
     console.log('=== ALL CHROMIUM VERIFICATION CHECKS PASSED ===');
   } finally {
     await browser.close();
     try { fs.unlinkSync(multiFixture); } catch {}
     try { fs.unlinkSync(discFixture); } catch {}
+    try { fs.unlinkSync(envWaterFixture); } catch {}
   }
 })().catch(err => {
   console.error('FAIL:', err);

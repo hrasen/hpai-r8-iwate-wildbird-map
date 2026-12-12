@@ -69,8 +69,55 @@ function buildMultiCaseFixture() {
   return tmpFile;
 }
 
+function buildEnvWaterFixture() {
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  const jsonData = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+  const baseCase = jsonData.cases[0];
+  const birdCase = {
+    ...baseCase,
+    is_non_bird_sample: false,
+  };
+  const envWaterCase = {
+    ...baseCase,
+    key: 'moe:66',
+    status: 'confirmed',
+    status_label: '高病原性確定',
+    collection_date: '2026-11-02',
+    collection_date_display: '11月2日',
+    municipality: '滝沢市',
+    municipality_code: '03216',
+    species: '該当なし（環境試料(水)）',
+    sample_type: '環境試料(水)',
+    is_non_bird_sample: true,
+    is_rare_species: false,
+    rare_species_raw: 'ー',
+    positive_count: 1,
+    positive_count_raw: '6検体（うち1検体で検出）',
+    moe_case_no: 66,
+    moe_case_no_raw: '66例目',
+    moe_pref_case_no: 1,
+    moe_pref_case_no_raw: '1例目',
+    pref_no: '',
+    pref_listed: false,
+    pref_removed: false,
+    source_presence: 'moe',
+    pref_raw: null,
+    final_result: 'H5亜型高病原性（NA亜型確定不可）',
+    discrepancies: {},
+  };
+  const dataJs = 'const DATA = ' + JSON.stringify([envWaterCase, birdCase]).replace(/<\//g, '<\\/') + ';';
+  const envHtml = html.replace(
+    /\/\* DATA_START \*\/[\s\S]*?\/\* DATA_END \*\//,
+    `/* DATA_START */\n${dataJs}\n/* DATA_END */`
+  );
+  const tmpFile = path.join(os.tmpdir(), `iwate-webkit-envwater-${Date.now()}.html`);
+  fs.writeFileSync(tmpFile, envHtml, 'utf8');
+  return { tmpFile, birdKey: birdCase.key };
+}
+
 const browser = await webkit.launch();
 const multiFixture = buildMultiCaseFixture();
+const envWaterFixture = buildEnvWaterFixture();
 let pass = 0;
 let fail = 0;
 
@@ -230,9 +277,72 @@ try {
     }
     await ctx.close();
   }
+
+  // REVIEW7 W: Environmental water sample display verification on WebKit (Takizawa vs Morioka)
+  {
+    const ctx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    const page = await ctx.newPage();
+    const problems = [];
+    page.on('pageerror', e => problems.push('pageerror: ' + e.message));
+    page.on('console', m => { if (m.type() === 'error') problems.push('console: ' + m.text()); });
+
+    await page.goto(pathToFileURL(envWaterFixture.tmpFile).href, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.querySelectorAll('#map svg path.leaflet-interactive').length === 33);
+    await page.waitForTimeout(400);
+
+    const takizawaRowText = await page.locator('#table tbody tr[data-key="moe:66"]').innerText();
+    if (!takizawaRowText.includes('検体数・検出数') || !takizawaRowText.includes('6検体（うち1検体で検出）')) {
+      problems.push(`滝沢市一覧行の表示不足: ${takizawaRowText}`);
+    }
+    if (takizawaRowText.includes('1羽') || takizawaRowText.includes('陽性羽数')) {
+      problems.push(`滝沢市一覧行に羽数表記混入: ${takizawaRowText}`);
+    }
+
+    const moriokaRowText = await page.locator(`#table tbody tr[data-key="${envWaterFixture.birdKey}"]`).innerText();
+    if (!moriokaRowText.includes('陽性羽数') || !moriokaRowText.includes('1羽')) {
+      problems.push(`盛岡市一覧行の羽数表記不足: ${moriokaRowText}`);
+    }
+
+    await page.locator('#table tbody tr[data-key="moe:66"]').click();
+    await page.waitForTimeout(300);
+    const envPopupText = await page.locator('#map .leaflet-popup .leaflet-popup-content-wrapper').innerText().catch(() => '');
+    const envDetailText = await page.locator('#detail').innerText().catch(() => '');
+    for (const [label, txt] of [['ポップアップ', envPopupText], ['詳細欄', envDetailText]]) {
+      if (!txt.includes('検体数・検出数') || !txt.includes('6検体（うち1検体で検出）')) {
+        problems.push(`滝沢市${label}の表示不足: ${txt}`);
+      }
+      if (txt.includes('1羽') || txt.includes('陽性羽数')) {
+        problems.push(`滝沢市${label}に羽数表記混入: ${txt}`);
+      }
+    }
+
+    await page.locator(`#table tbody tr[data-key="${envWaterFixture.birdKey}"]`).click();
+    await page.waitForTimeout(300);
+    const birdPopupText = await page.locator('#map .leaflet-popup .leaflet-popup-content-wrapper').innerText().catch(() => '');
+    const birdDetailText = await page.locator('#detail').innerText().catch(() => '');
+    for (const [label, txt] of [['ポップアップ', birdPopupText], ['詳細欄', birdDetailText]]) {
+      if (!txt.includes('陽性羽数') || !txt.includes('1羽')) {
+        problems.push(`盛岡市${label}の羽数表記不足: ${txt}`);
+      }
+    }
+
+    if (problems.length) {
+      fail++;
+      console.error(`FAIL [WebKit REVIEW7 W]: ${problems.join(' / ')}`);
+    } else {
+      pass++;
+      console.log('[PASS] WebKit REVIEW7 W: Takizawa env water shows 検体数・検出数 / 6検体（うち1検体で検出） (no 1羽/陽性羽数); Morioka shows 陽性羽数 / 1羽');
+    }
+    await ctx.close();
+  }
 } finally {
   await browser.close();
   try { fs.unlinkSync(multiFixture); } catch {}
+  try { fs.unlinkSync(envWaterFixture.tmpFile); } catch {}
 }
 
 console.log(`[WebKit Summary] ${pass} PASS / ${fail} FAIL`);
