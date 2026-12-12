@@ -1015,6 +1015,20 @@ svg.leaflet-image-layer.leaflet-interactive path {
   }
   .pick-list button:hover { background: #eff6ff; }
 
+  .warnings-box {
+    margin-top: 12px;
+    padding: 8px 10px;
+    background: #fffbeb;
+    border: 1px solid #f59e0b;
+    border-radius: 6px;
+    font-size: 11px;
+    line-height: 1.5;
+    color: #92400e;
+  }
+  .warnings-box h3 { font-size: 12px; margin: 0 0 4px; color: #92400e; }
+  .warnings-box ul { margin: 0; padding-left: 16px; }
+  .warnings-box li { margin-bottom: 2px; overflow-wrap: anywhere; }
+
   footer {
     padding: 8px calc(18px + env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) calc(18px + env(safe-area-inset-left));
     font-size: 11px;
@@ -1094,7 +1108,21 @@ svg.leaflet-image-layer.leaflet-interactive path {
       border-top: none;
       padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
     }
-    footer {
+    .warnings-box {
+    margin-top: 12px;
+    padding: 8px 10px;
+    background: #fffbeb;
+    border: 1px solid #f59e0b;
+    border-radius: 6px;
+    font-size: 11px;
+    line-height: 1.5;
+    color: #92400e;
+  }
+  .warnings-box h3 { font-size: 12px; margin: 0 0 4px; color: #92400e; }
+  .warnings-box ul { margin: 0; padding-left: 16px; }
+  .warnings-box li { margin-bottom: 2px; overflow-wrap: anywhere; }
+
+  footer {
       font-size: 9px;
       line-height: 1.25;
       padding: 2px calc(10px + env(safe-area-inset-right)) calc(2px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left));
@@ -1143,6 +1171,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
     </div>
 
     <div class="detail" id="detail" aria-live="polite"></div>
+
+    <section class="warnings-box" id="warnings-box" style="display:none;" aria-label="データ突合・確認事項"></section>
 
     <section class="notice-box" aria-label="岩手県からの注意書きと連絡先">
       <h3>注意書き・連絡先（岩手県公表より）</h3>
@@ -1254,8 +1284,22 @@ function renderSummary() {
     <div class="stat munis"><div class="num">${detectedMunis} / ${totalMunis}</div><div class="label">検出市町村数（確定・検査中）</div>${negSub}</div>`;
 }
 
+function renderWarnings() {
+  const box = document.getElementById('warnings-box');
+  if (!box) return;
+  const list = Array.isArray(META.warnings) ? META.warnings.filter(Boolean) : [];
+  if (!list.length) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  box.style.display = 'block';
+  box.innerHTML = `<h3>データ突合・確認事項</h3><ul>${list.map(w => `<li>${escHtml(w)}</li>`).join('')}</ul>`;
+}
+
 renderTimestamps();
 renderSummary();
+renderWarnings();
 
 // Group cases by municipality code
 const casesByMuni = new Map();

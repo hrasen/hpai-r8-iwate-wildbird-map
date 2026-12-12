@@ -20,8 +20,9 @@
       "negative_only_municipalities": 0,
       "listed_municipalities": 1
     },
-    "updated_at": "2026-12-12T11:44:44+09:00",
-    "checked_at": "2026-12-12T11:48:07+09:00"
+    "warnings": [],
+    "updated_at": "2026-12-12T12:03:27+09:00",
+    "checked_at": "2026-12-12T12:03:31+09:00"
   },
   "cases": [
     {
