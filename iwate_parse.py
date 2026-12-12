@@ -1,24 +1,32 @@
-"""データ解析: 岩手県HP（HTML表）・環境省（発生状況PDF）から岩手県分の検出行を取り出す"""
+"""Parsers for Iwate Prefecture HTML table and Ministry of the Environment (MOE) PDF."""
 
+from __future__ import annotations
+
+import io
 import re
-from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urljoin
 
+import pdfplumber
 from bs4 import BeautifulSoup
 
 from common import (
-    compact_text,
-    extract_subtype,
+    IWATE_PREF_URL,
+    MOE_INDEX_URL,
+    SEASON_START_YEAR,
+    format_month_day,
     is_empty_or_dash,
+    normalize_compact,
+    normalize_municipality,
     normalize_text,
     parse_positive_count,
+    parse_zone_lifted,
+    reiwa_to_western,
+    resolve_season_date,
 )
 
-PREF_URL = "https://www.pref.iwate.jp/kurashikankyou/shizen/yasei/1049896/1102666.html"
-MOE_PAGE_URL = "https://www.env.go.jp/nature/dobutsu/bird_flu/"
-
-MOE_PDF_HINT = "野鳥における鳥インフルエンザ発生状況"
-
-EXPECTED_PREF_HEADERS = [
+# Exact 9 expected columns on Iwate Prefecture page
+IWATE_EXPECTED_HEADERS = (
     "No.",
     "収容日",
     "発見場所",
@@ -28,324 +36,504 @@ EXPECTED_PREF_HEADERS = [
     "遺伝子検査結果",
     "病原性検査結果",
     "監視重点区域",
-]
+)
+
+# All 17 expected column keys in MOE PDF
+MOE_REQUIRED_COLUMNS = (
+    "case_no",
+    "collection_date",
+    "prefecture",
+    "pref_case_no",
+    "municipality",
+    "sample_type",
+    "species",
+    "rare_species",
+    "positive_count",
+    "rapid_result",
+    "rapid_date",
+    "ha_subtype",
+    "gene_pathogenicity",
+    "gene_date",
+    "final_result",
+    "zone_designated",
+    "zone_lifted",
+)
 
 
-@dataclass
-class ParsedTable:
-    rows: list
-    as_of: str
-    page_count: int
+def _extract_iwate_update_date(soup: BeautifulSoup) -> tuple[str, str, str]:
+    """Extract '更新日 令和8年12月10日' -> (updated_raw, updated_label, updated_date)."""
+    candidates: list[str] = []
+    for p in soup.select("p.update, .update"):
+        candidates.append(normalize_text(p.get_text(" ", strip=True)))
+    candidates.append(normalize_text(soup.get_text(" ", strip=True)))
+
+    for text in candidates:
+        m_r = re.search(r"更新日\s*令和\s*(\d+|元)\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", text)
+        if m_r:
+            ry_str = m_r.group(1)
+            ry = 1 if ry_str == "元" else int(ry_str)
+            mo, day = int(m_r.group(2)), int(m_r.group(3))
+            raw = f"令和{ry_str}年{mo}月{day}日"
+            iso = f"{reiwa_to_western(ry):04d}-{mo:02d}-{day:02d}"
+            return raw, f"{raw}更新", iso
+
+        m_w = re.search(r"更新日\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", text)
+        if m_w:
+            y, mo, day = int(m_w.group(1)), int(m_w.group(2)), int(m_w.group(3))
+            raw = f"{y}年{mo}月{day}日"
+            iso = f"{y:04d}-{mo:02d}-{day:02d}"
+            return raw, f"{raw}更新", iso
+
+    raise ValueError("岩手県ページから更新日（更新日 令和○年○月○日）を取得できませんでした")
 
 
-def parse_iwate_html(html: bytes) -> ParsedTable:
-    """岩手県「野鳥における高病原性鳥インフルエンザ検出状況」ページの表を解析する"""
+def _parse_iwate_zone_cell(cell_tag: Any) -> dict[str, str]:
+    """Parse Iwate's '監視重点区域' cell ('指定：12月10日' / '解除：...')."""
+    paragraphs = [normalize_text(p.get_text(" ", strip=True)) for p in cell_tag.find_all("p")]
+    lines = [ln for ln in paragraphs if ln]
+    if not lines:
+        raw_text = cell_tag.get_text("\n", strip=True)
+        lines = [normalize_text(ln) for ln in raw_text.splitlines() if normalize_text(ln)]
+
+    zone_raw = " / ".join(lines)
+    designated_raw = ""
+    lifted_part_raw = ""
+
+    for ln in lines:
+        m_des = re.search(r"指定\s*[:：]\s*(.*)", ln)
+        if m_des:
+            designated_raw = normalize_compact(m_des.group(1))
+        m_lift = re.search(r"解除\s*[:：]\s*(.*)", ln)
+        if m_lift:
+            lifted_part_raw = normalize_compact(m_lift.group(1))
+
+    designated_iso = resolve_season_date(designated_raw, season_start_year=SEASON_START_YEAR)
+    lifted_info = parse_zone_lifted(
+        lifted_part_raw,
+        season_start_year=SEASON_START_YEAR,
+        default_lifted_if_date_only=True,
+    )
+
+    return {
+        "zone_raw": zone_raw,
+        "designated_raw": designated_raw,
+        "designated": designated_iso,
+        "designated_display": format_month_day(designated_iso) if designated_iso else designated_raw,
+        "lifted_raw": lifted_info["lifted_raw"],
+        "lifted_date": lifted_info["lifted_date"],
+        "lifted_status": lifted_info["lifted_status"],
+        "lifted_display": lifted_info["lifted_display"],
+    }
+
+
+def parse_iwate_pref_html(html: str, source_url: str = IWATE_PREF_URL) -> dict[str, Any]:
+    """Parse Iwate Prefecture wild bird HPAI HTML page with strict header validation."""
+    if not html or not html.strip():
+        raise ValueError("岩手県ページのHTMLが空です")
+
     soup = BeautifulSoup(html, "html.parser")
+    updated_raw, updated_label, updated_date = _extract_iwate_update_date(soup)
 
-    pref_updated_at = ""
-    m = re.search(r"更新日\s*(令和[0-9]+年[0-9]+月[0-9]+日)", soup.get_text(" ", strip=True))
-    if m:
-        pref_updated_at = m.group(1)
-
-    table = None
-    for t in soup.find_all("table"):
-        headers = [normalize_text(th.get_text(" ", strip=True)) for th in t.find_all("th")]
-        if headers and headers[0].startswith("No") and "発見場所" in headers:
-            if headers != EXPECTED_PREF_HEADERS:
-                raise ValueError(f"岩手県ページの表ヘッダーが想定と異なります: {headers}")
-            table = t
+    target_table = None
+    for tbl in soup.find_all("table"):
+        thead = tbl.find("thead")
+        header_tr = thead.find("tr") if thead else tbl.find("tr")
+        if not header_tr:
+            continue
+        ths = header_tr.find_all(["th", "td"])
+        headers = [normalize_compact(th.get_text(" ", strip=True)) for th in ths]
+        if tuple(headers) == IWATE_EXPECTED_HEADERS:
+            target_table = tbl
             break
-    if table is None:
-        raise ValueError("岩手県ページの検出状況表（No./発見場所を含むtable）が見つかりません")
 
-    rows = []
-    for tr in table.find_all("tr"):
-        cells = tr.find_all(["th", "td"])
-        texts = [_cell_text(c) for c in cells]
-        if not texts or not re.fullmatch(r"[0-9]+", texts[0]):
+    if target_table is None:
+        raise ValueError(
+            f"岩手県ページの検査結果一覧テーブル（期待ヘッダー9列: {IWATE_EXPECTED_HEADERS}）が見つかりません"
+        )
+
+    tbody = target_table.find("tbody")
+    data_trs = tbody.find_all("tr") if tbody else target_table.find_all("tr")[1:]
+
+    rows: list[dict[str, Any]] = []
+    for idx, tr in enumerate(data_trs, start=1):
+        tds = tr.find_all(["td", "th"])
+        if not tds:
             continue
-        if len(texts) < len(EXPECTED_PREF_HEADERS):
-            raise ValueError(f"岩手県ページの行の列数が不足しています: {texts}")
-        rows.append(_build_pref_row(texts))
-    return ParsedTable(rows=rows, as_of=pref_updated_at, page_count=1)
+        texts = [normalize_text(td.get_text(" ", strip=True)) for td in tds]
+        if not any(texts):
+            continue
+        # Handle single-cell "なし" message if ever published
+        if len(tds) == 1 and ("なし" in texts[0] or "ありません" in texts[0]):
+            continue
+        if len(tds) != len(IWATE_EXPECTED_HEADERS):
+            raise ValueError(
+                f"岩手県ページの表 {idx}行目の列数が不正です: {len(tds)}列 (期待: {len(IWATE_EXPECTED_HEADERS)}列)"
+            )
 
+        pref_no = normalize_compact(texts[0])
+        collection_date_raw = normalize_compact(texts[1])
+        collection_date = resolve_season_date(
+            collection_date_raw, season_start_year=SEASON_START_YEAR
+        )
+        if not collection_date:
+            raise ValueError(
+                f"岩手県ページの表 {idx}行目の収容日を解析できません: {texts[1]!r}"
+            )
 
-def _cell_text(cell) -> str:
-    """セル内の<p>（監視重点区域の指定/解除など）を改行で結合して取り出す"""
-    ps = cell.find_all("p")
-    if ps:
-        return "\n".join(normalize_text(p.get_text(" ", strip=True)) for p in ps)
-    return normalize_text(cell.get_text(" ", strip=True))
+        municipality_raw = normalize_compact(texts[2])
+        municipality, municipality_code = normalize_municipality(municipality_raw)
 
+        species = normalize_text(texts[3])
+        if not species:
+            raise ValueError(f"岩手県ページの表 {idx}行目の鳥の種類が空です")
 
-def _build_pref_row(texts: list) -> dict:
-    zone = parse_zone_text(texts[8])
+        positive_count_raw = normalize_compact(texts[4])
+        positive_count = parse_positive_count(positive_count_raw)
+
+        # Keep empty cells strictly empty (do not guess)
+        rapid_test_result = "" if is_empty_or_dash(texts[5]) else texts[5]
+        gene_test_result = "" if is_empty_or_dash(texts[6]) else texts[6]
+        pathogenicity_result = "" if is_empty_or_dash(texts[7]) else texts[7]
+
+        zone_info = _parse_iwate_zone_cell(tds[8])
+
+        rows.append(
+            {
+                "pref_no": pref_no,
+                "collection_date_raw": collection_date_raw,
+                "collection_date": collection_date,
+                "municipality_raw": municipality_raw,
+                "municipality": municipality,
+                "municipality_code": municipality_code,
+                "species": species,
+                "positive_count_raw": positive_count_raw,
+                "positive_count": positive_count,
+                "rapid_test_result": rapid_test_result,
+                "gene_test_result": gene_test_result,
+                "pathogenicity_result": pathogenicity_result,
+                "zone_raw": zone_info["zone_raw"],
+                "zone_designated_raw": zone_info["designated_raw"],
+                "zone_designated": zone_info["designated"],
+                "zone_designated_display": zone_info["designated_display"],
+                "zone_lifted_raw": zone_info["lifted_raw"],
+                "zone_lifted_date": zone_info["lifted_date"],
+                "zone_lifted_status": zone_info["lifted_status"],
+                "zone_lifted_display": zone_info["lifted_display"],
+            }
+        )
+
     return {
-        "pref_no": texts[0],
-        "receive_date": texts[1],
-        "municipality": texts[2],
-        "species": texts[3],
-        "positive_count": parse_positive_count(texts[4]),
-        "rapid_result": texts[5],
-        "gene_result": texts[6],
-        "pathogenicity_result": texts[7],
-        "zone_designated": zone["designated"],
-        "zone_lifted": zone["lifted"],
-        "zone_lifted_planned": zone["lifted_planned"],
+        "source_url": source_url,
+        "updated_raw": updated_raw,
+        "updated_label": updated_label,
+        "updated_date": updated_date,
+        "rows": rows,
     }
 
 
-def parse_zone_text(text: str) -> dict:
-    """『指定:12月10日 解除:1/6予定』等の重点区域テキストを指定日・解除日・解除予定に分解する"""
-    result = {"designated": "", "lifted": "", "lifted_planned": ""}
-    lines = [normalize_text(x) for x in str(text or "").splitlines() if normalize_text(x)]
-    for line in lines:
-        m = re.match(r"^(指定|解除)\s*[:：]?\s*(.*)$", line)
-        if not m:
-            continue
-        key, val = m.group(1), m.group(2).strip()
-        if key == "指定":
-            if val and not is_empty_or_dash(val):
-                result["designated"] = val
-        else:
-            if not val or is_empty_or_dash(val):
-                continue
-            if "予定" in val:
-                result["lifted_planned"] = "予定"
-            else:
-                result["lifted"] = val
-    return result
+def parse_moe_index_html(html: str, base_url: str = MOE_INDEX_URL) -> dict[str, Any]:
+    """Extract the latest R8 (2026) wild bird HPAI PDF URL and as-of label from MOE index HTML."""
+    if not html or not html.strip():
+        raise ValueError("環境省ページのHTMLが空です")
 
-
-def extract_moe_pdf_link(html: bytes) -> str:
-    """環境省ページから今シーズンの野鳥発生状況PDFへの絶対URLを取り出す
-
-    「令和8(2026)年シーズンの野鳥の鳥インフルエンザ発生状況」リンクを正とし、
-    見つからない場合は「野鳥における鳥インフルエンザ発生状況」を含むPDFリンクから
-    最新（URLが大きい）ものを採用する。
-    """
     soup = BeautifulSoup(html, "html.parser")
-    current = []
-    fallback = []
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if not href.lower().endswith(".pdf"):
-            continue
-        label = normalize_text(a.get_text(" ", strip=True))
-        if "過去" in label or "過去分" in label:
-            continue
-        if MOE_PDF_HINT in label:
-            if href.startswith("http"):
-                url = href
-            elif href.startswith("/"):
-                url = "https://www.env.go.jp" + href
-            else:
-                url = "https://www.env.go.jp/nature/dobutsu/bird_flu/" + href
-            if "令和8" in label and "発生状況" in label:
-                current.append(url)
-            else:
-                fallback.append(url)
-    if current:
-        return max(current)
-    if fallback:
-        return max(fallback)
-    raise ValueError("環境省ページから野鳥発生状況PDFリンクを検出できません")
+    pdf_url = ""
+    link_text_found = ""
+    as_of_full = ""
+    as_of_short = ""
 
+    for a_tag in soup.find_all("a", href=True):
+        href = a_tag["href"].strip()
+        text = normalize_text(a_tag.get_text(" ", strip=True))
+        if (
+            href.lower().endswith(".pdf")
+            and "野鳥" in text
+            and "発生状況" in text
+            and ("令和8" in text or "2026" in text)
+            and not any(excl in text for excl in ("家きん", "飼養鳥", "哺乳類"))
+        ):
+            pdf_url = urljoin(base_url, href)
+            link_text_found = text
+            m_asof = re.search(r"[（(]([^()（）]*現在)[）)]", text)
+            if m_asof:
+                as_of_full = normalize_compact(m_asof.group(1))
+                # Short label: '12月11日現在' (strips leading '令和8年' / '2026年')
+                m_md = re.search(r"(\d{1,2}月\d{1,2}日現在)", as_of_full)
+                as_of_short = m_md.group(1) if m_md else as_of_full
+            break
 
-def parse_moe_pdf(pdf_bytes: bytes) -> ParsedTable:
-    """環境省の野鳥発生状況PDFから岩手県分の行を解析する
-
-    環境省PDFには「○月○日現在」の日付が本文に含まれないため、as_of は
-    呼び出し側（ページ取得時）に設定する。
-    """
-    import io
-
-    import pdfplumber
-
-    rows = []
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        for page in pdf.pages:
-            for table in page.extract_tables():
-                for parsed in _process_moe_table(table):
-                    rows.append(parsed)
-    if not rows:
-        raise ValueError("環境省PDFから岩手県分の行を解析できません（表構造の変化の可能性）")
-    return ParsedTable(rows=rows, as_of="", page_count=len(pdf.pages))
-
-
-def _process_moe_table(table: list) -> list:
-    """PDF表の1ページ分（行リスト）から見出し行を追跡しつつ岩手県分行を抽出する
-
-    環境省PDFは全件（陰性・判定不能含む）を掲載している。岩手県分は
-    都道府県列で絞り、判定不能の行（事例番号が「－」）も残す。
-    """
-    out = []
-    col_map = None
-    for raw_row in table:
-        cells = [normalize_text(c) for c in raw_row]
-        detected = _detect_moe_columns(cells)
-        if detected is not None:
-            col_map = detected
-            continue
-        if col_map is None:
-            continue
-        if not _row_is_iwate(cells, col_map):
-            continue
-        row = _build_moe_row(cells, col_map)
-        if row is not None:
-            out.append(row)
-    return out
-
-
-def _row_is_iwate(cells: list, mapping: dict) -> bool:
-    """都道府県列の値（無ければ行全体の文字列）に岩手を含むかで判定する"""
-    pref = _cell(cells, mapping, "prefecture")
-    if pref:
-        return "岩手" in pref
-    return "岩手" in "".join(cells)
-
-
-def _detect_moe_columns(cells: list) -> dict | None:
-    """見出し行かどうかを判定し、列キー→列indexのマッピングを返す
-
-    PDF内の部首・異体字は抽出結果が不安定なため、母音を含む部分文字列で
-    列を識別する（見出し行にしか出現しない語を使う）。
-    環境省の表は列順が固定（17列）で、見出しの1行目・2行目はセル結合で
-    空欄になる列がある。グループ見出し行（「簡易検査」「遺伝⼦検査」）の
-    直後2列がそれぞれの（結果, 結果判明日）、遺伝子検査グループの直後3列が
-    （HA亜型, 病原性, 結果判明日）なので、位置から割り当てる。
-    """
-    joined = " ".join(cells)
-    if "都道府県" not in joined or "結果判明日" not in joined:
-        return None
-    if "陽性個体数" not in joined or "市町村" not in joined or "種名" not in joined:
-        return None
-    if not any(w in joined for w in ("野鳥国内", "野鳥○例", "○例")):
-        return None
-
-    def find(*words: str) -> int | None:
-        for idx, cell in enumerate(cells):
-            if any(w in cell for w in words):
-                return idx
-        return None
-
-    mapping = {
-        "moe_case": find("野鳥国内", "野鳥○例", "○例"),
-        "collect_date": find("回収⽇", "回収日", "回収", "採取"),
-        "prefecture": find("都道府県"),
-        "pref_no": find("都道府県内"),
-        "municipality": find("市町村"),
-        "sample_type": find("検体の種類", "検体"),
-        "species": find("種名"),
-        "rare_species": find("希少"),
-        "positive_count": find("陽性個体数"),
-        "zone_designated": find("指定⽇", "指定日"),
-        "zone_lifted": find("解除⽇", "解除日"),
-    }
-    # 都道府県列と都道府県内列は「都道府県」で競合するので、都道府県内を除外して再取得
-    if mapping["pref_no"] is not None:
-        for idx, cell in enumerate(cells):
-            if "都道府県" in cell and "都道府県内" not in cell:
-                mapping["prefecture"] = idx
-                break
-    if mapping["moe_case"] is None or mapping["pref_no"] is None:
-        return None
-    if mapping["zone_lifted"] is None:
-        return None
-    mapping = {k: v for k, v in mapping.items() if v is not None}
-
-    # 「結果」「結果判明日」は簡易・遺伝子の両方にあるため、グループ見出し行から位置を割り当てる
-    # （列順は固定: 簡易[結果,判明日] 遺伝子[HA亜型,病原性,判明日] 最終判定）
-    # 見出しが1行に結合されて抽出される PDF ではグループ見出しセルが空なので、
-    # 「結果判明日」2列の位置から逆算する（簡易結果=1列目-1, 遺伝子グループ=2列目-3）。
-    rapid_group = gene_group = None
-    for idx, cell in enumerate(cells):
-        if "簡易" in cell:
-            rapid_group = idx
-        elif "遺伝" in cell:
-            gene_group = idx
-    if rapid_group is None or gene_group is None or rapid_group >= gene_group:
-        rapid_dates = [i for i, c in enumerate(cells) if "結果判明日" in c]
-        if len(rapid_dates) == 2 and rapid_dates[1] - rapid_dates[0] == 3:
-            rapid_group = rapid_dates[0] - 2
-            gene_group = rapid_dates[1] - 3
-    if rapid_group is None or gene_group is None or rapid_group >= gene_group:
-        return None
-    mapping["rapid_result"] = rapid_group + 1
-    mapping["rapid_result_date"] = rapid_group + 2
-    mapping["ha_subtype"] = gene_group + 1
-    mapping["pathogenicity"] = gene_group + 2
-    mapping["gene_result_date"] = gene_group + 3
-    final_result = mapping["gene_result_date"] + 1
-    if final_result >= len(cells):
-        return None
-    mapping["final_result"] = final_result
-    return mapping
-
-
-def _cell(cells: list, mapping: dict, key: str) -> str:
-    idx = mapping.get(key)
-    if idx is None or idx >= len(cells):
-        return ""
-    return cells[idx]
-
-
-def _compact_cell(cells: list, mapping: dict, key: str) -> str:
-    """セルを空白除去の1行文字列にする（PDF内の改行由来の空白を詰める）"""
-    return compact_text(_cell(cells, mapping, key))
-
-
-def _build_moe_row(cells: list, mapping: dict) -> dict | None:
-    case_raw = _cell(cells, mapping, "moe_case")
-    is_suspect = "疑い" in case_raw
-    if not case_raw:
-        return None
-    m = re.search(r"(\d+)\s*例目", case_raw)
-    moe_no = int(m.group(1)) if m else None
-    if not is_suspect and moe_no is None:
-        return None
-
-    collect = _cell(cells, mapping, "collect_date")
-    municipality = _cell(cells, mapping, "municipality")
-    if not municipality:
-        return None
-
-    final_result = _compact_cell(cells, mapping, "final_result")
-    ha_subtype = _compact_cell(cells, mapping, "ha_subtype")
-    pathogenicity = _compact_cell(cells, mapping, "pathogenicity")
-    rapid = _compact_cell(cells, mapping, "rapid_result")
-    zone_desig = _compact_cell(cells, mapping, "zone_designated")
-    zone_lift = _compact_cell(cells, mapping, "zone_lifted")
-
-    if "予定" in zone_lift:
-        zone_lift_planned = "予定"
-        zone_lift = ""
-    else:
-        zone_lift_planned = ""
-    m_lift = re.match(r"^([0-9]+[/月][0-9]+日?)\s*解除?$", zone_lift)
-    if m_lift:
-        zone_lift = m_lift.group(1)
+    if not pdf_url:
+        raise ValueError(
+            "環境省ページから令和8（2026）年シーズン野鳥発生状況PDFのリンクを取得できませんでした"
+        )
 
     return {
-        "moe_case_raw": case_raw,
-        "is_suspect": is_suspect,
-        "moe_no": moe_no,
-        "collect_date": collect,
-        "prefecture": _cell(cells, mapping, "prefecture"),
-        "pref_case_no": _compact_cell(cells, mapping, "pref_no"),
-        "municipality": municipality,
-        "sample_type": _compact_cell(cells, mapping, "sample_type"),
-        "species": _compact_cell(cells, mapping, "species"),
-        "rare_species": _compact_cell(cells, mapping, "rare_species"),
-        "positive_count": parse_positive_count(_cell(cells, mapping, "positive_count")),
-        "rapid_result": rapid,
-        "rapid_result_date": _compact_cell(cells, mapping, "rapid_result_date"),
-        "ha_subtype": ha_subtype,
-        "pathogenicity": pathogenicity,
-        "gene_result_date": _compact_cell(cells, mapping, "gene_result_date"),
-        "final_result": final_result,
-        "subtype": extract_subtype(ha_subtype, final_result),
-        "zone_designated": zone_desig,
-        "zone_lifted": zone_lift,
-        "zone_lifted_planned": zone_lift_planned,
+        "index_url": base_url,
+        "pdf_url": pdf_url,
+        "link_text": link_text_found,
+        "as_of_full": as_of_full,
+        "as_of_label": as_of_short or as_of_full,
     }
+
+
+def _detect_moe_column_map(table: list[list[str | None]]) -> tuple[dict[str, int] | None, int]:
+    """Detect the 17-column header row in an MOE PDF table by column name.
+
+    Returns (col_map, header_end_row_index).
+    """
+    for row_idx, row in enumerate(table[:5]):
+        if not row or len(row) < 15:
+            continue
+        cells = [normalize_compact(c) for c in row]
+        col_map: dict[str, int] = {}
+        result_date_indices: list[int] = []
+
+        for idx, c in enumerate(cells):
+            if not c:
+                continue
+            if "野鳥国内" in c and "例目" in c:
+                col_map["case_no"] = idx
+            elif "回収日" in c or "採取日" in c:
+                col_map["collection_date"] = idx
+            elif c == "都道府県":
+                col_map["prefecture"] = idx
+            elif "都道府県内" in c and "例目" in c:
+                col_map["pref_case_no"] = idx
+            elif "市町村" in c:
+                col_map["municipality"] = idx
+            elif "検体の種類" in c:
+                col_map["sample_type"] = idx
+            elif c == "種名":
+                col_map["species"] = idx
+            elif "希少" in c:
+                col_map["rare_species"] = idx
+            elif "陽性個体数" in c or "陽性数" in c:
+                col_map["positive_count"] = idx
+            elif c == "結果" and "rapid_result" not in col_map:
+                col_map["rapid_result"] = idx
+            elif "結果判明日" in c or c == "判明日":
+                result_date_indices.append(idx)
+            elif "HA亜型" in c or "亜型" in c:
+                col_map["ha_subtype"] = idx
+            elif c == "病原性":
+                col_map["gene_pathogenicity"] = idx
+            elif "最終判定" in c:
+                col_map["final_result"] = idx
+            elif "指定日" in c:
+                col_map["zone_designated"] = idx
+            elif "解除日" in c:
+                col_map["zone_lifted"] = idx
+
+        if len(result_date_indices) >= 2:
+            col_map["rapid_date"] = result_date_indices[0]
+            col_map["gene_date"] = result_date_indices[1]
+
+        if all(k in col_map for k in MOE_REQUIRED_COLUMNS):
+            return col_map, row_idx + 1
+
+    return None, 0
+
+
+def _is_moe_data_row(cells: list[str], col_map: dict[str, int]) -> bool:
+    """Return True if a normalized row is a valid MOE national data row (including '－' negative rows)."""
+    max_idx = max(col_map.values())
+    if len(cells) <= max_idx:
+        return False
+
+    case_compact = normalize_compact(cells[col_map["case_no"]])
+    date_compact = normalize_compact(cells[col_map["collection_date"]])
+    pref_compact = normalize_compact(cells[col_map["prefecture"]])
+
+    valid_case = (
+        bool(re.fullmatch(r"\d+例目", case_compact))
+        or is_empty_or_dash(case_compact)
+        or ("疑い" in case_compact)
+    )
+    valid_date = bool(re.search(r"\d{1,2}(?:/|月)\d{1,2}日?", date_compact))
+    valid_pref = bool(re.search(r"(?:北海道|東京都|京都府|大阪府|.+県)$", pref_compact))
+    return valid_case and valid_date and valid_pref
+
+
+def _parse_rare_species(raw: str) -> bool:
+    """Only '○'/'〇'/'◯'/'該当' means rare species; 'ー'/'－'/empty is strictly False."""
+    c = normalize_compact(raw)
+    if not c or is_empty_or_dash(c):
+        return False
+    return c in {"○", "〇", "◯", "◎", "該当"} or c.startswith("該当")
+
+
+def parse_moe_pdf(
+    pdf_bytes: bytes,
+    source_pdf_url: str = "",
+    as_of_label: str = "",
+) -> dict[str, Any]:
+    """Parse MOE wild bird HPAI PDF bytes using pdfplumber with strict structure validation."""
+    if not pdf_bytes:
+        raise ValueError("環境省PDFデータが空です")
+
+    try:
+        pdf = pdfplumber.open(io.BytesIO(pdf_bytes))
+    except Exception as exc:
+        raise ValueError(f"環境省PDFを開けません（破損または非PDF）: {exc}") from exc
+
+    with pdf:
+        if len(pdf.pages) == 0:
+            raise ValueError("環境省PDFのページ数が0です")
+
+        active_col_map: dict[str, int] | None = None
+        expected_col_count = 0
+        total_national_rows = 0
+        iwate_rows: list[dict[str, Any]] = []
+
+        for page_idx, page in enumerate(pdf.pages, start=1):
+            tables = page.extract_tables() or []
+            for table in tables:
+                if not table:
+                    continue
+                detected_map, start_row = _detect_moe_column_map(table)
+                if detected_map is not None:
+                    active_col_map = detected_map
+                    expected_col_count = len(table[start_row - 1])
+                    rows_to_scan = table[start_row:]
+                elif active_col_map is not None:
+                    # Continuation page without repeated header
+                    rows_to_scan = table
+                else:
+                    continue
+
+                for row in rows_to_scan:
+                    if not row:
+                        continue
+                    if expected_col_count and len(row) != expected_col_count:
+                        # Skip title/footer single-cell banners, but guard against column shift on data-like rows
+                        non_empty = [normalize_text(c) for c in row if normalize_text(c)]
+                        if len(non_empty) >= 5:
+                            raise ValueError(
+                                f"環境省PDF {page_idx}ページ目で列数が変化しました: {len(row)}列 (期待: {expected_col_count}列)"
+                            )
+                        continue
+
+                    cells = [normalize_text(c) for c in row]
+                    if not any(cells):
+                        continue
+                    if not _is_moe_data_row(cells, active_col_map):
+                        continue
+
+                    total_national_rows += 1
+                    pref = normalize_compact(cells[active_col_map["prefecture"]])
+                    if pref != "岩手県":
+                        continue
+
+                    muni_raw = normalize_compact(cells[active_col_map["municipality"]])
+                    species_raw = normalize_text(cells[active_col_map["species"]])
+                    if not muni_raw or not species_raw:
+                        continue
+
+                    municipality, municipality_code = normalize_municipality(muni_raw)
+                    case_no_raw = normalize_compact(cells[active_col_map["case_no"]])
+                    m_case = re.fullmatch(r"(\d+)例目", case_no_raw)
+                    moe_case_no = int(m_case.group(1)) if m_case else None
+
+                    pref_case_raw = normalize_compact(cells[active_col_map["pref_case_no"]])
+                    m_pcase = re.fullmatch(r"(\d+)例目", pref_case_raw)
+                    moe_pref_case_no = int(m_pcase.group(1)) if m_pcase else None
+
+                    coll_raw = normalize_compact(cells[active_col_map["collection_date"]])
+                    coll_iso = resolve_season_date(coll_raw, season_start_year=SEASON_START_YEAR)
+                    if not coll_iso:
+                        raise ValueError(
+                            f"環境省PDF 岩手県行の回収日を解析できません: {coll_raw!r}"
+                        )
+
+                    sample_type = normalize_compact(cells[active_col_map["sample_type"]])
+                    rare_raw = normalize_compact(cells[active_col_map["rare_species"]])
+                    is_rare = _parse_rare_species(rare_raw)
+
+                    pos_raw = normalize_text(cells[active_col_map["positive_count"]])
+                    pos_count = parse_positive_count(pos_raw)
+
+                    rapid_res = cells[active_col_map["rapid_result"]]
+                    rapid_res = "" if is_empty_or_dash(rapid_res) else normalize_compact(rapid_res)
+
+                    rapid_date_raw = cells[active_col_map["rapid_date"]]
+                    rapid_date_raw = "" if is_empty_or_dash(rapid_date_raw) else normalize_compact(rapid_date_raw)
+                    rapid_date_iso = resolve_season_date(
+                        rapid_date_raw, season_start_year=SEASON_START_YEAR
+                    )
+
+                    ha_subtype = cells[active_col_map["ha_subtype"]]
+                    ha_subtype = "" if is_empty_or_dash(ha_subtype) else normalize_text(ha_subtype)
+
+                    gene_path = cells[active_col_map["gene_pathogenicity"]]
+                    gene_path = "" if is_empty_or_dash(gene_path) else normalize_text(gene_path)
+
+                    gene_date_raw = cells[active_col_map["gene_date"]]
+                    gene_date_raw = "" if is_empty_or_dash(gene_date_raw) else normalize_compact(gene_date_raw)
+                    gene_date_iso = resolve_season_date(
+                        gene_date_raw, season_start_year=SEASON_START_YEAR
+                    )
+
+                    final_result = cells[active_col_map["final_result"]]
+                    final_result = "" if is_empty_or_dash(final_result) else normalize_text(final_result)
+
+                    zone_des_raw = cells[active_col_map["zone_designated"]]
+                    zone_des_raw = "" if is_empty_or_dash(zone_des_raw) else normalize_compact(zone_des_raw)
+                    zone_des_iso = resolve_season_date(
+                        zone_des_raw, season_start_year=SEASON_START_YEAR
+                    )
+
+                    zone_lifted = parse_zone_lifted(
+                        cells[active_col_map["zone_lifted"]],
+                        season_start_year=SEASON_START_YEAR,
+                        default_lifted_if_date_only=False,
+                    )
+
+                    iwate_rows.append(
+                        {
+                            "moe_case_no_raw": case_no_raw,
+                            "moe_case_no": moe_case_no,
+                            "moe_pref_case_no_raw": pref_case_raw,
+                            "moe_pref_case_no": moe_pref_case_no,
+                            "collection_date_raw": coll_raw,
+                            "collection_date": coll_iso,
+                            "municipality_raw": muni_raw,
+                            "municipality": municipality,
+                            "municipality_code": municipality_code,
+                            "sample_type": sample_type,
+                            "species": species_raw,
+                            "rare_species_raw": rare_raw,
+                            "is_rare_species": is_rare,
+                            "positive_count_raw": pos_raw,
+                            "positive_count": pos_count,
+                            "rapid_test_result": rapid_res,
+                            "rapid_test_date_raw": rapid_date_raw,
+                            "rapid_test_date": rapid_date_iso,
+                            "ha_subtype": ha_subtype,
+                            "gene_pathogenicity": gene_path,
+                            "gene_test_date_raw": gene_date_raw,
+                            "gene_test_date": gene_date_iso,
+                            "final_result": final_result,
+                            "zone_designated_raw": zone_des_raw,
+                            "zone_designated": zone_des_iso,
+                            "zone_designated_display": (
+                                format_month_day(zone_des_iso) if zone_des_iso else zone_des_raw
+                            ),
+                            "zone_lifted_raw": zone_lifted["lifted_raw"],
+                            "zone_lifted_date": zone_lifted["lifted_date"],
+                            "zone_lifted_status": zone_lifted["lifted_status"],
+                            "zone_lifted_display": zone_lifted["lifted_display"],
+                        }
+                    )
+
+        if active_col_map is None:
+            raise ValueError("環境省PDFから17列の見出し行を検出できませんでした")
+        if total_national_rows == 0:
+            raise ValueError("環境省PDFから全国データ行を1件も抽出できませんでした")
+
+        return {
+            "source_pdf_url": source_pdf_url,
+            "as_of_label": as_of_label,
+            "page_count": len(pdf.pages),
+            "total_national_rows": total_national_rows,
+            "iwate_rows": iwate_rows,
+        }

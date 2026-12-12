@@ -1,8 +1,15 @@
 .venv/
-tools/
 __pycache__/
+*.pyc
 *.log
+*.log.*
 *.bak
 *.tmp
+_site/
 moe_r8_wildbird_*.pdf
 iwate_pref_page.html
+# Ignore raw/temporary files under tools/ while tracking verification scripts
+tools/n03/
+tools/*.zip
+tools/*.geojson
+tools/_*

@@ -1,10 +1,9 @@
 {
-  "pref_hash": "b317742b7cc946bf0a1a35f8b160043e83f8ab2e16976c3d8ed95ad28f39f01e",
-  "moe_hash": "09b1cdd3f9e12e3723091c08a2f8b4cab32fcf0f850569c1fafc9f7aac0336ca",
-  "moe_url": "https://www.env.go.jp/content/000438579.pdf",
-  "pref_updated_at": "令和8年12月10日",
-  "moe_as_of": "12月11日現在",
-  "total_records": 1,
-  "data_hash": "165b4acbe064cb405ef8326780b3210dcf69eff18c01076a6ae30e6ebdc132c2",
-  "last_updated": "2026-12-12T09:20:44"
+  "data_hash": "fcfae875a349d1b4683766f836fa70fc4e70454b45e967ecdc3dc68938edb24c",
+  "case_count": 1,
+  "pref_updated_label": "令和8年12月10日更新",
+  "moe_as_of_label": "12月11日現在",
+  "moe_pdf_url": "https://www.env.go.jp/content/000438579.pdf",
+  "updated_at": "2026-12-12T09:34:53+09:00",
+  "checked_at": "2026-12-12T09:34:56+09:00"
 }

@@ -1,861 +1,901 @@
-"""岩手県 野鳥の高病原性鳥インフルエンザ検出状況 監視スクリプト
+"""Iwate Prefecture wild bird HPAI monitor, reconciler, and static map generator."""
 
-データソース:
-  - 岩手県 「野鳥における鳥インフルエンザについて」HTML表
-  - 環境省 「野鳥における鳥インフルエンザ発生状況」PDF（岩手県分行のみ）
-
-突合方針:
-  1. 環境省の確定事例番号（例: 1例目）を主キーに突合
-  2. 疑い事例・番号欠落時は (市町村 + 回収/収容日 + 鳥種) で突合
-  3. 突合できない行は単独行として追加（推測でマージしない）
-  4. 値が異なる項目は両値（県公表 / 環境省公表）を併記して表示する
-
-市町村別マーカーは iwate_municipalities.geojson の重心を使い、同一市町村の
-複数事例は円状にオフセットする。
-"""
+from __future__ import annotations
 
 import argparse
 import hashlib
 import json
 import logging
-import math
-import os
 import re
-import shutil
-from datetime import datetime
-from logging.handlers import TimedRotatingFileHandler
+import sys
+from pathlib import Path
+from typing import Any
 
 import requests
 
 from common import (
-    compact_text,
-    compute_data_hash,
-    date_order_key,
-    display_date,
+    IWATE_MUNICIPALITIES,
+    IWATE_PREF_URL,
+    MOE_INDEX_URL,
+    REQUEST_HEADERS,
+    STATUS_CONFIRMED,
+    STATUS_LABELS,
+    STATUS_NEGATIVE,
+    STATUS_PENDING,
+    atomic_write_json,
+    atomic_write_text,
+    format_month_day,
     is_empty_or_dash,
-    municipal_key,
-    normalize_date,
-    normalize_date_iso,
+    normalize_compact,
     normalize_text,
+    now_jst_iso,
 )
 from iwate_parse import (
-    MOE_PAGE_URL,
-    PREF_URL,
-    extract_moe_pdf_link,
-    parse_iwate_html,
+    parse_iwate_pref_html,
+    parse_moe_index_html,
     parse_moe_pdf,
-    parse_zone_text,
 )
 
-STATE_FILE = "iwate_state.json"
-OUTPUT_JSON = "iwate_r8_wildbird_data.json"
-GEOJSON_FILE = "iwate_municipalities.geojson"
-TEMPLATE_HTML = "iwate_map_template.html"
-OUTPUT_HTML = "index.html"
-OVERRIDES_FILE = "manual_overrides.json"
-LOG_FILE = "iwate_monitor.log"
-LOG_BACKUP_DAYS = 30
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/125.0 Safari/537.36"
-    )
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+DATA_JSON_NAME = "iwate_r8_wildbird_data.json"
+STATE_JSON_NAME = "iwate_state.json"
+MANUAL_OVERRIDES_NAME = "manual_overrides.json"
+GEOJSON_NAME = "iwate_municipalities.geojson"
+TEMPLATE_HTML_NAME = "iwate_map_template.html"
+OUTPUT_HTML_NAME = "index.html"
+
+DISCREPANCY_LABELS = {
+    "collection_date": "回収日（収容日）",
+    "municipality": "市町村",
+    "species": "種名（鳥の種類）",
+    "positive_count": "陽性羽数（陽性個体数）",
+    "rapid_test_result": "簡易検査結果",
+    "gene_test_result": "遺伝子検査結果",
+    "pathogenicity_result": "病原性・最終判定",
+    "zone_designated": "重点区域 指定日",
+    "zone_lifted": "重点区域 解除日",
 }
-SEASON_START_YEAR = 2026
-
-HTML_PLACEHOLDER = "/*__IWATE_DATA__*/ null"
-EMBEDDED_DATA_MARKER = "const EMBEDDED_DATA = "
-
-REQUIRED_RECORD_FIELDS = (
-    "municipality",
-    "species",
-    "status",
-    "status_label",
-)
-
-logger = logging.getLogger("iwate_monitor")
 
 
-def setup_logger() -> None:
+def setup_logger() -> logging.Logger:
+    logger = logging.getLogger("iwate_monitor")
     logger.setLevel(logging.INFO)
-    if logger.handlers:
-        return
-    formatter = logging.Formatter(
-        "%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
-    )
-    file_handler = TimedRotatingFileHandler(
-        filename=LOG_FILE, when="midnight", interval=1,
-        backupCount=LOG_BACKUP_DAYS, encoding="utf-8",
-    )
-    file_handler.suffix = "%Y-%m-%d"
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
-    console = logging.StreamHandler()
-    console.setFormatter(formatter)
-    logger.addHandler(console)
-
-
-# ==========================================
-# 取得
-# ==========================================
-def fetch_data():
-    """県HP・環境省PDFをフェッチしてパース結果を返す（環境省失敗時は None で継続）"""
-    pref_resp = requests.get(PREF_URL, headers=HEADERS, timeout=30)
-    pref_resp.raise_for_status()
-    pref_resp.encoding = pref_resp.apparent_encoding
-    pref = parse_iwate_html(pref_resp.content)
-
-    moe = None
-    moe_url = ""
-    moe_as_of = ""
-    moe_hash = ""
-    try:
-        page_resp = requests.get(MOE_PAGE_URL, headers=HEADERS, timeout=30)
-        page_resp.raise_for_status()
-        page_resp.encoding = page_resp.apparent_encoding
-        moe_url = extract_moe_pdf_link(page_resp.content)
-        m = re.search(r"(\d+月\d+日現在)", normalize_text(page_resp.text))
-        if m:
-            moe_as_of = m.group(1)
-        pdf_resp = requests.get(moe_url, headers=HEADERS, timeout=60)
-        pdf_resp.raise_for_status()
-        moe_hash = hashlib.sha256(pdf_resp.content).hexdigest()
-        moe = parse_moe_pdf(pdf_resp.content)
-    except Exception as exc:
-        logger.warning("環境省PDFの取得・解析に失敗しました（県HPのみで継続）: %s", exc)
-
-    return pref, moe, moe_url, moe_as_of, moe_hash
-
-
-# ==========================================
-# 突合
-# ==========================================
-def compute_status(moe_row: dict | None, pref_row: dict | None) -> str:
-    """行の表示ステータスを判定する（confirmed / pending / negative）"""
-    row = moe_row or pref_row or {}
-    final = normalize_text(row.get("final_result", ""))
-    rapid = normalize_text(row.get("rapid_result", ""))
-    gene = normalize_text((pref_row or {}).get("gene_result", ""))
-    patho = normalize_text((pref_row or {}).get("pathogenicity_result", ""))
-    combined = f"{final} {gene} {patho}"
-
-    if re.search(r"(低|高)病原性", combined):
-        return "confirmed"
-    if "陰性" in combined:
-        return "negative"
-    if row.get("is_suspect") or "疑い" in final or "検査中" in combined or "陽性" in rapid or "陽性" in gene:
-        return "pending"
-    return "pending"
-
-
-STATUS_LABELS = {
-    "confirmed": "監視区域指定中",
-    "pending": "検査中",
-    "negative": "陰性",
-    "lifted": "解除済",
-}
-STATUS_RANK = {"confirmed": 0, "pending": 1, "negative": 2, "lifted": 3}
-
-DONE_STATUSES = {"解除済"}
-
-
-def status_code(moe_row: dict | None, pref_row: dict | None, zone_lifted_date: str = "") -> str:
-    """表示ステータスコードを返す。監視区域解除日があれば lifted にする"""
-    if compact_text(zone_lifted_date):
-        return "lifted"
-    return compute_status(moe_row, pref_row)
-
-
-def _rows_compatible(pref_row: dict, moe_row: dict) -> bool:
-    """事例番号一致で突合する前に、市町村・日付・鳥種の一致を確認する
-
-    環境省は全国番号、県は県内番号のため番号だけで突合すると別事案を
-    マージする恐れがある。どちらも情報がある項目は一致必須とし、
-    片方にしかない項目は除外条件にしない（推測でマージしない）。
-    """
-    pm = municipal_key((pref_row or {}).get("municipality", ""))
-    mm = municipal_key((moe_row or {}).get("municipality", ""))
-    if pm and mm and pm != mm:
-        return False
-    pd = normalize_date_iso((pref_row or {}).get("receive_date", ""))
-    md = normalize_date_iso((moe_row or {}).get("collect_date", ""))
-    if pd and md and pd != md:
-        return False
-    ps = normalize_text((pref_row or {}).get("species", ""))
-    ms = normalize_text((moe_row or {}).get("species", ""))
-    if ps and ms and ps != ms:
-        return False
-    return True
-
-
-def is_zone_lifted(record: dict) -> bool:
-    """監視区域が解除済みかを判定する（解除日がある、または解除ステータス）"""
-    return bool(compact_text(record.get("zone_lifted_date", ""))) or (
-        record.get("status") in DONE_STATUSES
-    )
-
-
-def _has_parenthesized_date(value: str) -> bool:
-    """『12月10日（1月6日解除）』のように括弧内に日付を含むか判定する"""
-    return bool(
-        re.search(
-            r"[（(][^（）()]*\d{1,2}\s*[/月]\s*\d{1,2}",
-            normalize_text(value),
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
         )
-    )
+        logger.addHandler(handler)
+    return logger
 
 
-def merge_text_field(
-    field: str,
-    pref_value,
-    moe_value,
-    conflicts: list,
-    transform=lambda v: normalize_text(v) if v is not None else "",
-    equal=lambda a, b: a == b,
-) -> str:
-    """県・環境省のテキスト値を1つに決める。異なる場合は両値を併記して conflicts に登録する
+logger = setup_logger()
 
-    括弧内補足日付（『12月10日（1月6日解除）』等）を含む値は、片側だけの
-    情報を失わないため正規化で捨てず、原文のまま優先して使う。
+
+def fetch_text(url: str, timeout: int = 30) -> str:
+    resp = requests.get(url, headers=REQUEST_HEADERS, timeout=timeout)
+    resp.raise_for_status()
+    resp.encoding = resp.apparent_encoding or "utf-8"
+    return resp.text
+
+
+def fetch_bytes(url: str, timeout: int = 45) -> bytes:
+    resp = requests.get(url, headers=REQUEST_HEADERS, timeout=timeout)
+    resp.raise_for_status()
+    return resp.content
+
+
+def _is_negative_or_indeterminate(text: str) -> bool:
+    c = normalize_compact(text)
+    if not c:
+        return False
+    return ("陰性" in c) or ("判定不能" in c) or ("高病原性でない" in c)
+
+
+def _is_high_path_confirmed(text: str) -> bool:
+    c = normalize_compact(text)
+    if not c:
+        return False
+    if _is_negative_or_indeterminate(c):
+        return False
+    if "低病原性" in c:
+        return False
+    return "高病原性" in c
+
+
+def classify_status(moe_row: dict[str, Any] | None, pref_row: dict[str, Any] | None) -> str:
+    """Classify into confirmed / pending / negative (DESIGN.md §2).
+
+    MOE final_result & gene_pathogenicity are authoritative.
+    '低病原性' is never classified as confirmed.
+    '陰性（高病原性でない...）' is strictly negative (never misclassified as confirmed).
     """
-    pref_str = "" if pref_value is None else str(pref_value)
-    moe_str = "" if moe_value is None else str(moe_value)
-    if _has_parenthesized_date(pref_str) or _has_parenthesized_date(moe_str):
-        p_raw = normalize_text(pref_str) if pref_str else ""
-        m_raw = normalize_text(moe_str) if moe_str else ""
-        if not p_raw:
-            return m_raw
-        if not m_raw:
-            return p_raw
-        if equal(p_raw, m_raw):
-            return p_raw
-        conflicts.append(field)
-        return f"県公表: {p_raw} / 環境省公表: {m_raw}"
-    p = transform(pref_value) if pref_value is not None else ""
-    m = transform(moe_value) if moe_value is not None else ""
-    if not p:
-        return m
-    if not m:
-        return p
-    if equal(p, m):
-        return p
-    conflicts.append(field)
-    return f"県公表: {p} / 環境省公表: {m}"
+    if moe_row:
+        final_res = moe_row.get("final_result", "")
+        gene_path = moe_row.get("gene_pathogenicity", "")
+        if _is_negative_or_indeterminate(final_res) or _is_negative_or_indeterminate(gene_path):
+            return STATUS_NEGATIVE
+        if _is_high_path_confirmed(final_res) or _is_high_path_confirmed(gene_path):
+            return STATUS_CONFIRMED
+
+    if pref_row:
+        pref_path = pref_row.get("pathogenicity_result", "")
+        pref_gene = pref_row.get("gene_test_result", "")
+        if _is_negative_or_indeterminate(pref_path) or _is_negative_or_indeterminate(pref_gene):
+            return STATUS_NEGATIVE
+        if _is_high_path_confirmed(pref_path):
+            return STATUS_CONFIRMED
+
+    return STATUS_PENDING
 
 
-def merge_date_field(
-    field: str,
-    pref_value,
-    moe_value,
-    conflicts: list,
-) -> tuple[str, str]:
-    """日付フィールドを突合し、(表示用, ISO) を返す
-
-    括弧内補足日付や「予定」付きの値は正規化で情報を失うため、片側に
-    しかない場合はそのまま採り、両側にある場合は ISO 正規化して比較し、
-    相違時は両値を併記して conflicts に登録する。
-    """
-    pref_str = "" if pref_value is None else str(pref_value)
-    moe_str = "" if moe_value is None else str(moe_value)
-    p_raw = normalize_text(pref_str) if pref_str else ""
-    m_raw = normalize_text(moe_str) if moe_str else ""
-    if _has_parenthesized_date(p_raw) or _has_parenthesized_date(m_raw):
-        if not p_raw:
-            return m_raw, normalize_date_iso(m_raw)
-        if not m_raw:
-            return p_raw, normalize_date_iso(p_raw)
-        if p_raw == m_raw:
-            return p_raw, normalize_date_iso(p_raw)
-        conflicts.append(field)
-        return f"県公表: {p_raw} / 環境省公表: {m_raw}", ""
-    p = normalize_date(p_raw) if p_raw else ""
-    m = normalize_date(m_raw) if m_raw else ""
-    if not p:
-        return m, normalize_date_iso(m_raw) if m_raw else ""
-    if not m:
-        return p, normalize_date_iso(p_raw) if p_raw else ""
-    if p == m:
-        return p, normalize_date_iso(p_raw) or normalize_date_iso(m_raw)
-    conflicts.append(field)
-    return (
-        f"県公表: {p} / 環境省公表: {m}",
-        normalize_date_iso(p_raw) or normalize_date_iso(m_raw),
-    )
+def _rapid_polarity(val: str) -> str:
+    c = normalize_compact(val)
+    if not c:
+        return ""
+    if "陽性" in c:
+        return "positive"
+    if "陰性" in c:
+        return "negative"
+    if "検査中" in c:
+        return "pending"
+    return c
 
 
-def merge_zone_fields(
-    pref_value, moe_value, conflicts: list
-) -> tuple[str, str, str]:
-    """重点区域フィールドを (指定日表示, 解除日表示, 解除予定) に決める
+def _compute_discrepancies(
+    pref_row: dict[str, Any] | None, moe_row: dict[str, Any] | None
+) -> dict[str, dict[str, str]]:
+    """Record substantive disagreements when BOTH sources report non-empty conflicting values."""
+    if not pref_row or not moe_row:
+        return {}
 
-    県HPの重点区域欄は『指定:12月10日 解除:1/6予定』のような複合テキスト
-    なので parse_zone_text で分解してから突合する。環境省側が空なら県の
-    解除予定も拾う。
-    """
-    p_zone = parse_zone_text(pref_value) if pref_value else {}
-    m_zone = parse_zone_text(moe_value) if moe_value else {}
-    designated, _ = merge_date_field(
-        "zone_designated",
-        p_zone.get("designated"),
-        m_zone.get("designated"),
-        conflicts,
-    )
-    lifted, _ = merge_date_field(
-        "zone_lifted",
-        p_zone.get("lifted"),
-        m_zone.get("lifted"),
-        conflicts,
-    )
-    planned = merge_text_field(
-        "zone_lifted_planned",
-        p_zone.get("lifted_planned"),
-        m_zone.get("lifted_planned"),
-        conflicts,
-    )
-    return designated, lifted, planned
+    diffs: dict[str, dict[str, str]] = {}
 
+    if (
+        pref_row.get("collection_date")
+        and moe_row.get("collection_date")
+        and pref_row["collection_date"] != moe_row["collection_date"]
+    ):
+        diffs["collection_date"] = {
+            "label": DISCREPANCY_LABELS["collection_date"],
+            "pref": format_month_day(pref_row["collection_date"]),
+            "moe": format_month_day(moe_row["collection_date"]),
+        }
 
-def build_records(pref_rows: list, moe_rows: list) -> list:
-    """県HP行・環境省PDF行を突合して表示用レコードリストを組み立てる"""
-    used_moe = set()
-    used_pref = set()
-    pairs: list[tuple[int | None, int | None]] = []
+    if (
+        pref_row.get("municipality")
+        and moe_row.get("municipality")
+        and pref_row["municipality"] != moe_row["municipality"]
+    ):
+        diffs["municipality"] = {
+            "label": DISCREPANCY_LABELS["municipality"],
+            "pref": pref_row["municipality"],
+            "moe": moe_row["municipality"],
+        }
 
-    moe_by_no: dict[int, int] = {}
-    for j, m in enumerate(moe_rows):
-        if m.get("moe_no") is not None:
-            moe_by_no.setdefault(m["moe_no"], j)
+    if (
+        pref_row.get("species")
+        and moe_row.get("species")
+        and normalize_compact(pref_row["species"]) != normalize_compact(moe_row["species"])
+    ):
+        diffs["species"] = {
+            "label": DISCREPANCY_LABELS["species"],
+            "pref": pref_row["species"],
+            "moe": moe_row["species"],
+        }
 
-    # 1) 環境省確定事例番号で突合
-    for i, p in enumerate(pref_rows):
-        try:
-            no = int(p.get("pref_no", ""))
-        except (TypeError, ValueError):
-            no = None
-        j = moe_by_no.get(no) if no is not None else None
+    if (
+        pref_row.get("positive_count") is not None
+        and moe_row.get("positive_count") is not None
+        and pref_row["positive_count"] != moe_row["positive_count"]
+    ):
+        diffs["positive_count"] = {
+            "label": DISCREPANCY_LABELS["positive_count"],
+            "pref": f"{pref_row['positive_count']}羽",
+            "moe": f"{moe_row['positive_count']}羽",
+        }
+
+    p_rapid = pref_row.get("rapid_test_result", "")
+    m_rapid = moe_row.get("rapid_test_result", "")
+    if p_rapid and m_rapid and _rapid_polarity(p_rapid) != _rapid_polarity(m_rapid):
+        diffs["rapid_test_result"] = {
+            "label": DISCREPANCY_LABELS["rapid_test_result"],
+            "pref": p_rapid,
+            "moe": m_rapid,
+        }
+
+    p_gene = pref_row.get("gene_test_result", "")
+    m_gene = moe_row.get("ha_subtype", "")
+    if p_gene and m_gene and p_gene != "検査中" and m_gene != "検査中":
+        pg_c = normalize_compact(p_gene)
+        mg_c = normalize_compact(m_gene)
+        # Compatible if one contains the other's subtype token (e.g. 'H5亜型陽性' vs 'H5亜型')
+        if pg_c != mg_c and not (mg_c in pg_c or pg_c in mg_c):
+            diffs["gene_test_result"] = {
+                "label": DISCREPANCY_LABELS["gene_test_result"],
+                "pref": p_gene,
+                "moe": m_gene,
+            }
+
+    p_path = pref_row.get("pathogenicity_result", "")
+    m_final = moe_row.get("final_result", "") or moe_row.get("gene_pathogenicity", "")
+    if p_path and m_final and p_path != "検査中" and m_final != "検査中":
+        p_neg = _is_negative_or_indeterminate(p_path)
+        m_neg = _is_negative_or_indeterminate(m_final)
+        p_hi = _is_high_path_confirmed(p_path)
+        m_hi = _is_high_path_confirmed(m_final)
+        if (p_neg != m_neg) or (p_hi != m_hi):
+            diffs["pathogenicity_result"] = {
+                "label": DISCREPANCY_LABELS["pathogenicity_result"],
+                "pref": p_path,
+                "moe": m_final,
+            }
+
+    if (
+        pref_row.get("zone_designated")
+        and moe_row.get("zone_designated")
+        and pref_row["zone_designated"] != moe_row["zone_designated"]
+    ):
+        diffs["zone_designated"] = {
+            "label": DISCREPANCY_LABELS["zone_designated"],
+            "pref": pref_row.get("zone_designated_display") or pref_row["zone_designated"],
+            "moe": moe_row.get("zone_designated_display") or moe_row["zone_designated"],
+        }
+
+    if pref_row.get("zone_lifted_date") and moe_row.get("zone_lifted_date"):
         if (
-            j is not None
-            and j not in used_moe
-            and _rows_compatible(p, moe_rows[j])
+            pref_row["zone_lifted_date"] != moe_row["zone_lifted_date"]
+            or pref_row.get("zone_lifted_status") != moe_row.get("zone_lifted_status")
         ):
-            pairs.append((i, j))
-            used_pref.add(i)
-            used_moe.add(j)
+            diffs["zone_lifted"] = {
+                "label": DISCREPANCY_LABELS["zone_lifted"],
+                "pref": pref_row.get("zone_lifted_display") or pref_row["zone_lifted_raw"],
+                "moe": moe_row.get("zone_lifted_display") or moe_row["zone_lifted_raw"],
+            }
 
-    # 2) (市町村 + 日付 + 鳥種) で突合
-    for i, p in enumerate(pref_rows):
-        if i in used_pref:
+    return diffs
+
+
+def _load_manual_overrides(path: Path) -> dict[str, Any]:
+    """Read manual_overrides.json in read-only mode (never modify it)."""
+    if not path.exists():
+        return {"cases": {}}
+    with path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name} の形式が不正です（JSONオブジェクトではありません）")
+    cases = data.get("cases", {})
+    if not isinstance(cases, dict):
+        raise ValueError(f"{path.name} の 'cases' はオブジェクトである必要があります")
+    return data
+
+
+def _lookup_manual_override(
+    overrides: dict[str, Any],
+    record_key: str,
+    moe_case_no: int | None,
+    pref_no: str,
+    municipality_code: str,
+    collection_date: str,
+    species: str,
+) -> dict[str, Any] | None:
+    cases_map = overrides.get("cases", {})
+    candidates: list[str] = []
+    if moe_case_no is not None:
+        candidates.append(f"moe:{moe_case_no}")
+    if pref_no:
+        candidates.append(f"pref:{pref_no}")
+    candidates.append(record_key)
+    candidates.append(f"{municipality_code}:{collection_date}:{normalize_compact(species)}")
+
+    for k in candidates:
+        entry = cases_map.get(k)
+        if isinstance(entry, dict):
+            links = entry.get("links") or []
+            clean_links = [
+                {"label": str(item.get("label", "")), "url": str(item.get("url", ""))}
+                for item in links
+                if isinstance(item, dict) and item.get("url")
+            ]
+            return {
+                "matched_key": k,
+                "note": str(entry.get("note", "") or ""),
+                "links": clean_links,
+                "verified_at": str(entry.get("verified_at", "") or ""),
+            }
+    return None
+
+
+def _find_previous_case(
+    prev_cases: list[dict[str, Any]],
+    used_prev_indices: set[int],
+    moe_case_no: int | None,
+    pref_no: str,
+    municipality_code: str,
+    collection_date: str,
+    species: str,
+) -> dict[str, Any] | None:
+    """Find matching case in previous dataset to preserve pref_removed / pref_no history."""
+    sp_norm = normalize_compact(species)
+    # 1. Exact moe_case_no
+    if moe_case_no is not None:
+        for idx, pc in enumerate(prev_cases):
+            if idx in used_prev_indices:
+                continue
+            if pc.get("moe_case_no") == moe_case_no:
+                used_prev_indices.add(idx)
+                return pc
+    # 2. Exact (municipality_code, collection_date, species)
+    for idx, pc in enumerate(prev_cases):
+        if idx in used_prev_indices:
             continue
-        pk = municipal_key(p.get("municipality", ""))
-        pd = normalize_date_iso(p.get("receive_date", ""))
-        ps = normalize_text(p.get("species", ""))
-        for j, m in enumerate(moe_rows):
-            if j in used_moe:
+        if (
+            pc.get("municipality_code") == municipality_code
+            and pc.get("collection_date") == collection_date
+            and normalize_compact(pc.get("species")) == sp_norm
+        ):
+            used_prev_indices.add(idx)
+            return pc
+    # 3. Matching pref_no + municipality_code
+    if pref_no:
+        for idx, pc in enumerate(prev_cases):
+            if idx in used_prev_indices:
+                continue
+            if pc.get("pref_no") == pref_no and pc.get("municipality_code") == municipality_code:
+                used_prev_indices.add(idx)
+                return pc
+    return None
+
+
+def merge_sources(
+    pref_data: dict[str, Any],
+    moe_data: dict[str, Any],
+    prev_cases: list[dict[str, Any]],
+    manual_overrides: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Reconcile Iwate Prefecture table and MOE PDF rows without guessing empty values."""
+    pref_rows = list(pref_data.get("rows", []))
+    moe_rows = list(moe_data.get("iwate_rows", []))
+
+    matched_pref_indices: set[int] = set()
+    pairs: list[tuple[dict[str, Any] | None, dict[str, Any] | None]] = []
+
+    # Step 1: Match MOE rows -> Pref rows
+    # Pass 1a: moe_pref_case_no == pref_no AND same municipality_code
+    moe_to_pref: dict[int, int] = {}
+    for m_idx, m_row in enumerate(moe_rows):
+        m_pno = m_row.get("moe_pref_case_no")
+        if m_pno is None:
+            continue
+        for p_idx, p_row in enumerate(pref_rows):
+            if p_idx in matched_pref_indices:
                 continue
             if (
-                pk == municipal_key(m.get("municipality", ""))
-                and pd
-                and pd == normalize_date_iso(m.get("collect_date", ""))
-                and ps
-                and ps == normalize_text(m.get("species", ""))
+                str(m_pno) == p_row.get("pref_no")
+                and m_row["municipality_code"] == p_row["municipality_code"]
             ):
-                pairs.append((i, j))
-                used_pref.add(i)
-                used_moe.add(j)
+                moe_to_pref[m_idx] = p_idx
+                matched_pref_indices.add(p_idx)
                 break
 
-    # 3) 突合できない行は単独行として追加
-    for j in range(len(moe_rows)):
-        if j not in used_moe:
-            pairs.append((None, j))
-    for i in range(len(pref_rows)):
-        if i not in used_pref:
-            pairs.append((i, None))
+    # Pass 1b: (municipality_code, collection_date, normalized species) 1-to-1 in order
+    for m_idx, m_row in enumerate(moe_rows):
+        if m_idx in moe_to_pref:
+            continue
+        m_key = (
+            m_row["municipality_code"],
+            m_row["collection_date"],
+            normalize_compact(m_row["species"]),
+        )
+        for p_idx, p_row in enumerate(pref_rows):
+            if p_idx in matched_pref_indices:
+                continue
+            p_key = (
+                p_row["municipality_code"],
+                p_row["collection_date"],
+                normalize_compact(p_row["species"]),
+            )
+            if m_key == p_key:
+                moe_to_pref[m_idx] = p_idx
+                matched_pref_indices.add(p_idx)
+                break
 
-    records = []
-    for idx, (i, j) in enumerate(pairs):
-        p = pref_rows[i] if i is not None else None
-        m = moe_rows[j] if j is not None else None
-        conflicts: list[str] = []
+    for m_idx, m_row in enumerate(moe_rows):
+        p_idx = moe_to_pref.get(m_idx)
+        pairs.append((m_row, pref_rows[p_idx] if p_idx is not None else None))
 
-        municipality = merge_text_field(
-            "municipality",
-            (p or {}).get("municipality"),
-            (m or {}).get("municipality"),
-            conflicts,
-        )
-        species = merge_text_field(
-            "species", (p or {}).get("species"), (m or {}).get("species"), conflicts
-        )
-        date, collection_date_iso = merge_date_field(
-            "collection_date",
-            (p or {}).get("receive_date"),
-            (m or {}).get("collect_date"),
-            conflicts,
-        )
-        positive_count = merge_text_field(
-            "positive_count",
-            (p or {}).get("positive_count"),
-            (m or {}).get("positive_count"),
-            conflicts,
-            transform=lambda v: "" if v is None else str(v),
-        )
-        rapid = merge_text_field(
-            "rapid_result",
-            (p or {}).get("rapid_result"),
-            (m or {}).get("rapid_result"),
-            conflicts,
-        )
-        zone_desig, zone_lift, zone_planned = merge_zone_fields(
-            (p or {}).get("zone_designated")
-            if (p and (p.get("zone_designated") or p.get("zone_lifted")))
-            else None,
-            (m or {}).get("zone_designated")
-            if (m and (m.get("zone_designated") or m.get("zone_lifted")))
-            else None,
-            conflicts,
+    for p_idx, p_row in enumerate(pref_rows):
+        if p_idx not in matched_pref_indices:
+            pairs.append((None, p_row))
+
+    # Build unified records
+    used_prev_indices: set[int] = set()
+    triple_counter: dict[tuple[str, str, str], int] = {}
+    records: list[dict[str, Any]] = []
+
+    pref_url = pref_data.get("source_url") or IWATE_PREF_URL
+    moe_pdf_url = moe_data.get("source_pdf_url") or ""
+
+    for m_row, p_row in pairs:
+        if m_row and p_row:
+            source_presence = "both"
+        elif m_row:
+            source_presence = "moe"
+        else:
+            source_presence = "pref"
+
+        # Authoritative core identifiers (MOE first when present, else Pref)
+        municipality = (m_row or p_row)["municipality"]
+        municipality_code = (m_row or p_row)["municipality_code"]
+        collection_date = (m_row or p_row)["collection_date"]
+        species = (m_row or p_row)["species"]
+        moe_case_no = m_row["moe_case_no"] if m_row else None
+        moe_case_no_raw = m_row["moe_case_no_raw"] if m_row else ""
+        moe_pref_case_no = m_row["moe_pref_case_no"] if m_row else None
+        moe_pref_case_no_raw = m_row["moe_pref_case_no_raw"] if m_row else ""
+
+        pref_no = p_row["pref_no"] if p_row else ""
+        prev_match = _find_previous_case(
+            prev_cases,
+            used_prev_indices,
+            moe_case_no,
+            pref_no,
+            municipality_code,
+            collection_date,
+            species,
         )
 
-        moe_case_no = m.get("moe_no") if m else None
-        pref_no = (p or {}).get("pref_no", "")
-        display_no = (
-            str(moe_case_no) if moe_case_no is not None else (str(pref_no) if pref_no else "")
+        status = classify_status(m_row, p_row)
+
+        if p_row is not None:
+            pref_listed = True
+            pref_removed = False
+        else:
+            pref_listed = False
+            if prev_match and (
+                prev_match.get("pref_listed")
+                or prev_match.get("pref_removed")
+                or prev_match.get("pref_no")
+            ):
+                pref_removed = True
+                if not pref_no and prev_match.get("pref_no"):
+                    pref_no = str(prev_match["pref_no"])
+            else:
+                pref_removed = False
+                if not pref_no and moe_pref_case_no is not None:
+                    pref_no = str(moe_pref_case_no)
+
+        # Positive count: MOE if present else Pref (never guess)
+        positive_count = (
+            m_row["positive_count"]
+            if (m_row and m_row["positive_count"] is not None)
+            else (p_row["positive_count"] if p_row else None)
         )
-        moe_case_raw = normalize_text(m.get("moe_case_raw", "")) if m else ""
-        title_no = (
-            f"{moe_case_no}例目"
-            if moe_case_no is not None
+        positive_count_raw = (
+            m_row["positive_count_raw"]
+            if (m_row and m_row["positive_count_raw"])
+            else (p_row["positive_count_raw"] if p_row else "")
+        )
+
+        # Stable key
+        triple = (municipality_code, collection_date, normalize_compact(species))
+        triple_counter[triple] = triple_counter.get(triple, 0) + 1
+        seq = triple_counter[triple]
+        if moe_case_no is not None:
+            record_key = f"moe:{moe_case_no}"
+        else:
+            record_key = f"case:{municipality_code}:{collection_date}:{normalize_compact(species)}:{seq}"
+
+        # Test & zone summary fields (source-faithful; empty stays empty)
+        rapid_test_result = (
+            m_row["rapid_test_result"]
+            if (m_row and m_row["rapid_test_result"])
+            else (p_row["rapid_test_result"] if p_row else "")
+        )
+        rapid_test_date = m_row["rapid_test_date"] if m_row else ""
+        rapid_test_date_raw = m_row["rapid_test_date_raw"] if m_row else ""
+
+        ha_subtype = m_row["ha_subtype"] if m_row else ""
+        gene_pathogenicity = m_row["gene_pathogenicity"] if m_row else ""
+        gene_test_date = m_row["gene_test_date"] if m_row else ""
+        gene_test_date_raw = m_row["gene_test_date_raw"] if m_row else ""
+        final_result = m_row["final_result"] if m_row else ""
+
+        zone_designated = (
+            m_row["zone_designated"]
+            if (m_row and m_row["zone_designated"])
+            else (p_row["zone_designated"] if p_row else "")
+        )
+        zone_designated_display = (
+            format_month_day(zone_designated)
+            if zone_designated
             else (
-                (moe_case_raw or "県公表のみ")
-                if m is not None
-                else f"県{pref_no}例目"
+                (m_row["zone_designated_raw"] if m_row else "")
+                or (p_row["zone_designated_raw"] if p_row else "")
             )
         )
-        if m is not None and m.get("is_suspect") and "疑い" not in title_no:
-            title_no = f"疑い {title_no}"
 
-        status = status_code(m, p, zone_lift)
-        status_label = STATUS_LABELS[status]
+        if m_row and (m_row["zone_lifted_date"] or m_row["zone_lifted_raw"]):
+            zone_lifted_date = m_row["zone_lifted_date"]
+            zone_lifted_status = m_row["zone_lifted_status"]
+            zone_lifted_display = m_row["zone_lifted_display"]
+            zone_lifted_raw = m_row["zone_lifted_raw"]
+        elif p_row and (p_row["zone_lifted_date"] or p_row["zone_lifted_raw"]):
+            zone_lifted_date = p_row["zone_lifted_date"]
+            zone_lifted_status = p_row["zone_lifted_status"]
+            zone_lifted_display = p_row["zone_lifted_display"]
+            zone_lifted_raw = p_row["zone_lifted_raw"]
+        else:
+            zone_lifted_date = ""
+            zone_lifted_status = ""
+            zone_lifted_display = ""
+            zone_lifted_raw = ""
 
-        gene_result = merge_text_field(
-            "gene_result",
-            (p or {}).get("gene_result"),
-            (m or {}).get("gene_result_date"),
-            conflicts,
+        discrepancies = _compute_discrepancies(p_row, m_row)
+        manual = _lookup_manual_override(
+            manual_overrides,
+            record_key,
+            moe_case_no,
+            pref_no,
+            municipality_code,
+            collection_date,
+            species,
         )
-        patho_result = merge_text_field(
-            "pathogenicity_result",
-            (p or {}).get("pathogenicity_result"),
-            (m or {}).get("pathogenicity"),
-            conflicts,
-        )
-        ha_subtype = merge_text_field(
-            "ha_subtype",
-            (p or {}).get("ha_subtype"),
-            (m or {}).get("ha_subtype"),
-            conflicts,
-        )
-        subtype = merge_text_field(
-            "subtype",
-            (p or {}).get("subtype"),
-            (m or {}).get("subtype"),
-            conflicts,
-        )
-        final_result = merge_text_field(
-            "final_result",
-            (p or {}).get("final_result"),
-            (m or {}).get("final_result"),
-            conflicts,
-        )
-        sample_type = (m or {}).get("sample_type", "")
-        rare_species = bool((m or {}).get("rare_species", ""))
-        moe_press_url = (m or {}).get("press_url", "")
 
         records.append(
             {
-                "id": f"r{idx + 1}",
-                "case_no": display_no,
-                "display_no": display_no,
-                "moe_case_no": moe_case_no,
-                "pref_case_no": pref_no,
-                "pref_no": pref_no,
-                "title_no": title_no,
-                "prefecture": "岩手県",
-                "municipality": municipality or "不明",
-                "species": species or "不明",
-                "sample_type": sample_type,
-                "is_rare_species": rare_species,
-                "collection_date": date,
-                "collection_date_iso": collection_date_iso,
-                "date": date,
-                "confirm_date": "",
-                "confirm_date_iso": "",
+                "key": record_key,
+                "status": status,
+                "status_label": STATUS_LABELS[status],
+                "collection_date": collection_date,
+                "collection_date_display": format_month_day(collection_date),
+                "municipality": municipality,
+                "municipality_code": municipality_code,
+                "species": species,
+                "sample_type": m_row["sample_type"] if m_row else "",
+                "is_rare_species": bool(m_row["is_rare_species"]) if m_row else False,
+                "rare_species_raw": m_row["rare_species_raw"] if m_row else "",
                 "positive_count": positive_count,
-                "positive_count_raw": positive_count,
-                "status": status_label,
-                "status_code": status,
-                "status_label": status_label,
-                "rapid_test_result": rapid,
-                "rapid_test_date": (m or {}).get("rapid_result_date", ""),
-                "rapid_result": rapid,
-                "gene_result": gene_result,
-                "pathogenicity_result": patho_result,
+                "positive_count_raw": positive_count_raw,
+                "moe_case_no": moe_case_no,
+                "moe_case_no_raw": moe_case_no_raw,
+                "moe_pref_case_no": moe_pref_case_no,
+                "moe_pref_case_no_raw": moe_pref_case_no_raw,
+                "pref_no": pref_no,
+                "pref_listed": pref_listed,
+                "pref_removed": pref_removed,
+                "source_presence": source_presence,
+                "rapid_test_result": rapid_test_result,
+                "rapid_test_date": rapid_test_date,
+                "rapid_test_date_raw": rapid_test_date_raw,
                 "ha_subtype": ha_subtype,
+                "gene_pathogenicity": gene_pathogenicity,
+                "gene_test_date": gene_test_date,
+                "gene_test_date_raw": gene_test_date_raw,
                 "final_result": final_result,
-                "subtype": subtype,
-                "zone_designated_date": zone_desig,
-                "zone_lifted_date": zone_lift,
-                "zone_designated": zone_desig,
-                "zone_lifted": zone_lift,
-                "zone_lifted_planned": zone_planned,
-                "is_suspect": bool(m and m.get("is_suspect")),
-                "moe_press_url": moe_press_url,
-                "source": "both" if (p and m) else ("pref" if p else "moe"),
-                "conflicts": conflicts,
+                "zone_designated": zone_designated,
+                "zone_designated_display": zone_designated_display,
+                "zone_lifted_date": zone_lifted_date,
+                "zone_lifted_status": zone_lifted_status,
+                "zone_lifted_display": zone_lifted_display,
+                "zone_lifted_raw": zone_lifted_raw,
+                "pref_raw": p_row,
+                "moe_raw": m_row,
+                "discrepancies": discrepancies,
+                "source_urls": {
+                    "pref": pref_url,
+                    "moe_index": MOE_INDEX_URL,
+                    "moe_pdf": moe_pdf_url,
+                },
+                "manual": manual,
             }
         )
 
-    records.sort(
-        key=lambda r: (
-            STATUS_RANK[r["status_code"]],
-            -date_order_key(r["collection_date"], SEASON_START_YEAR)[1],
-            r["display_no"] or "999",
+    def _sort_key(rec: dict[str, Any]) -> tuple[Any, ...]:
+        pno_int = int(rec["pref_no"]) if rec["pref_no"].isdigit() else 99999
+        mno_int = rec["moe_case_no"] if rec["moe_case_no"] is not None else 99999
+        return (
+            rec["collection_date"],
+            rec["municipality_code"],
+            pno_int,
+            mno_int,
+            rec["species"],
+            rec["key"],
         )
-    )
+
+    records.sort(key=_sort_key)
     return records
 
 
-# ==========================================
-# 市町村別マーカー
-# ==========================================
-def load_municipalities() -> dict:
-    with open(GEOJSON_FILE, "r", encoding="utf-8") as f:
-        geo = json.load(f)
-    centers: dict[str, tuple[float, float]] = {}
-    for feat in geo["features"]:
-        name = normalize_text(feat["properties"]["name"])
-        coords = feat["geometry"]["coordinates"]
-
-        rings: list[list[tuple[float, float]]] = []
-        if feat["geometry"]["type"] == "Polygon":
-            rings = coords
-        else:
-            for poly in coords:
-                rings.extend(poly)
-
-        best_ring = max(rings, key=lambda ring: abs(_ring_area(ring)))
-        lat, lng = _centroid(best_ring)
-
-        alt = municipal_key(name)
-        centers[name] = (lat, lng)
-        centers.setdefault(alt, (lat, lng))
-    return centers
-
-
-def _ring_area(ring: list) -> float:
-    area = 0.0
-    for k in range(len(ring) - 1):
-        x1, y1 = ring[k]
-        x2, y2 = ring[k + 1]
-        area += x1 * y2 - x2 * y1
-    return area / 2.0
-
-
-def _centroid(ring: list) -> tuple[float, float]:
-    sx = sy = 0.0
-    n = 0
-    for x, y in ring:
-        sx += x
-        sy += y
-        n += 1
-    if n == 0:
-        return (0.0, 0.0)
-    return (round(sy / n, 6), round(sx / n, 6))
-
-
-def attach_municipality_markers(records: list, centers: dict) -> None:
-    """各レコードに市町村重心座標（lat, lng）を付与し、同一市町村は円状にオフセットする"""
-    used: dict[str, int] = {}
-    for r in records:
-        coord = centers.get(normalize_text(r["municipality"])) or centers.get(
-            municipal_key(r["municipality"])
-        )
-        if not coord:
-            r["lat"] = None
-            r["lng"] = None
-            logger.warning("市町村座標未一致: %s", r["municipality"])
-            continue
-        count = used.get(r["municipality"], 0)
-        used[r["municipality"]] = count + 1
-        if count == 0:
-            lat, lng = coord
-        else:
-            ring = (count - 1) // 6 + 1
-            angle = ((count - 1) % 6) * (2.0 * math.pi / 6.0)
-            radius = 0.02 * ring
-            lat = coord[0] + math.sin(angle) * radius
-            lng = coord[1] + math.cos(angle) * radius
-        r["lat"] = round(lat, 6)
-        r["lng"] = round(lng, 6)
-
-
-# ==========================================
-# 検証・出力
-# ==========================================
-def validate_payload(data: dict) -> bool:
-    if not isinstance(data, dict):
-        return False
-    records = data.get("records")
-    if not isinstance(records, list) or not records:
-        return False
-    if data.get("total_records") != len(records):
-        return False
-    for r in records:
-        if not isinstance(r, dict):
-            return False
-        for f in REQUIRED_RECORD_FIELDS:
-            v = r.get(f)
-            if not isinstance(v, str) or not v.strip():
-                return False
-        if r.get("status_code") not in STATUS_LABELS:
-            return False
-    return True
-
-
-def load_valid_json(path: str) -> tuple[bool, dict | None]:
-    if not os.path.exists(path):
-        return False, None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return False, None
-    return (validate_payload(data), data) if validate_payload(data) else (False, None)
-
-
-def load_valid_html(path: str) -> tuple[bool, dict | None]:
-    if not os.path.exists(path):
-        return False, None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read()
-    except Exception:
-        return False, None
-    if not content.strip() or HTML_PLACEHOLDER in content or "</html>" not in content:
-        return False, None
-    pos = content.find(EMBEDDED_DATA_MARKER)
-    if pos == -1:
-        return False, None
-    start = pos + len(EMBEDDED_DATA_MARKER)
-    while start < len(content) and content[start].isspace():
-        start += 1
-    if start >= len(content) or content[start] != "{":
-        return False, None
-    try:
-        data, end = json.JSONDecoder().raw_decode(content, start)
-    except Exception:
-        return False, None
-    if not content[end:].lstrip().startswith(";"):
-        return False, None
-    return (validate_payload(data), data) if validate_payload(data) else (False, None)
-
-
-def load_valid_state(path: str) -> tuple[bool, dict | None]:
-    if not os.path.exists(path):
-        return False, None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            state = json.load(f)
-    except Exception:
-        return False, None
-    if not isinstance(state, dict):
-        return False, None
-    if not isinstance(state.get("pref_hash"), str) or not state["pref_hash"].strip():
-        return False, None
-    return True, state
-
-
-def render_html(data: dict, template_path: str = TEMPLATE_HTML) -> str:
-    with open(template_path, "r", encoding="utf-8") as f:
-        html = f.read()
-    if HTML_PLACEHOLDER not in html:
-        raise ValueError(f"テンプレートにプレースホルダがありません: {template_path}")
-    json_str = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
-    final = html.replace(HTML_PLACEHOLDER, json_str, 1)
-    if HTML_PLACEHOLDER in final or "</html>" not in final:
-        raise ValueError("生成HTMLの検証に失敗しました")
-    return final
-
-
-def write_outputs_atomically(data: dict, final_html: str, state: dict) -> None:
-    targets = [
-        (OUTPUT_JSON, f"{OUTPUT_JSON}.tmp", f"{OUTPUT_JSON}.bak"),
-        (OUTPUT_HTML, f"{OUTPUT_HTML}.tmp", f"{OUTPUT_HTML}.bak"),
-        (STATE_FILE, f"{STATE_FILE}.tmp", f"{STATE_FILE}.bak"),
-    ]
-    replaced: list[tuple[str, str, bool]] = []
-    try:
-        with open(targets[0][1], "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        with open(targets[1][1], "w", encoding="utf-8") as f:
-            f.write(final_html)
-        with open(targets[2][1], "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-
-        ok_json, j = load_valid_json(targets[0][1])
-        ok_html, h = load_valid_html(targets[1][1])
-        ok_state, st = load_valid_state(targets[2][1])
-        if not (ok_json and ok_html and ok_state):
-            raise ValueError("一時出力の構造検証に失敗しました")
-        if compute_data_hash(j) != compute_data_hash(h) or st.get("data_hash") != compute_data_hash(j):
-            raise ValueError("一時出力間の整合性検証に失敗しました")
-
-        existed = {path: os.path.exists(path) for path, _, _ in targets}
-        for path, _, bak in targets:
-            if existed[path]:
-                shutil.copy2(path, bak)
-        for path, tmp, bak in targets:
-            os.replace(tmp, path)
-            replaced.append((path, bak, existed[path]))
-    except Exception:
-        for path, bak, ex in reversed(replaced):
-            try:
-                if ex and os.path.exists(bak):
-                    os.replace(bak, path)
-                elif not ex and os.path.exists(path):
-                    os.remove(path)
-            except Exception as rb:
-                logger.error("ロールバック失敗 (%s): %s", path, rb)
-        raise
-    finally:
-        for _, tmp, bak in targets:
-            for extra in (tmp, bak):
-                if os.path.exists(extra):
-                    try:
-                        os.remove(extra)
-                    except OSError:
-                        pass
-
-
-def summarize_changes(prev: list, new: list) -> list[str]:
-    def key(r):
-        if r.get("moe_case_no") is not None:
-            return f"moe:{r['moe_case_no']}"
-        return f"{r['municipality']}|{r['collection_date']}|{r['species']}"
-
-    prev_map = {key(r): r for r in prev}
-    changes = []
-    for r in new:
-        k = key(r)
-        loc = r["municipality"]
-        if k not in prev_map:
-            changes.append(f"【新規】{r['title_no']} {loc}（{r['species']} / {r['status_label']}）")
-        else:
-            old = prev_map[k]
-            if (
-                old.get("status") != r["status"]
-                or old.get("final_result") != r["final_result"]
-                or old.get("zone_lifted") != r["zone_lifted"]
-                or old.get("moe_case_no") != r["moe_case_no"]
-            ):
-                changes.append(
-                    f"【更新】{r['title_no']} {loc}：{old.get('status_label')} -> {r['status_label']}"
-                )
-    return changes
-
-
-# ==========================================
-# メイン
-# ==========================================
-def main() -> None:
-    parser = argparse.ArgumentParser(description="岩手県 野鳥 高病原性鳥インフルエンザ監視")
-    parser.add_argument("--force", action="store_true", help="変更がなくても再生成する")
-    args = parser.parse_args()
-
-    setup_logger()
-    logger.info("監視チェック開始（岩手県 野鳥）")
-
-    pref, moe, moe_url, moe_as_of, moe_hash = fetch_data()
-
-    pref_hash = hashlib.sha256(
-        json.dumps(pref.rows, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    ).hexdigest()
-
-    state_valid, prev_state = load_valid_state(STATE_FILE)
-    json_valid, prev_json = load_valid_json(OUTPUT_JSON)
-    html_valid, prev_html = load_valid_html(OUTPUT_HTML)
-    outputs_consistent = (
-        state_valid
-        and json_valid
-        and html_valid
-        and compute_data_hash(prev_json) == compute_data_hash(prev_html)
-        and (prev_state or {}).get("data_hash") == compute_data_hash(prev_json)
-    )
-
-    changed = (
-        not state_valid
-        or (prev_state or {}).get("pref_hash") != pref_hash
-        or (prev_state or {}).get("moe_hash") != moe_hash
-        or (prev_state or {}).get("moe_url") != moe_url
-    )
-
-    if not args.force and not changed and outputs_consistent:
-        logger.info("県HP・環境省PDFに変動はありません。処理を終了します。")
+def validate_against_previous(
+    new_cases: list[dict[str, Any]], prev_cases: list[dict[str, Any]]
+) -> None:
+    """Fail-safe check: prevent silent loss of existing confirmed/negative cases or count drops."""
+    if not prev_cases:
         return
-    if not outputs_consistent and not changed:
-        logger.warning(
-            "既存出力の不整合を検出しました（json=%s html=%s state=%s）。再生成します。",
-            json_valid,
-            html_valid,
-            state_valid,
+
+    new_moe_nos = {c["moe_case_no"] for c in new_cases if c.get("moe_case_no") is not None}
+    new_triples = {
+        (c["municipality_code"], c["collection_date"], normalize_compact(c["species"]))
+        for c in new_cases
+    }
+
+    for pc in prev_cases:
+        status = pc.get("status")
+        p_moe = pc.get("moe_case_no")
+        p_triple = (
+            pc.get("municipality_code"),
+            pc.get("collection_date"),
+            normalize_compact(pc.get("species")),
+        )
+        if status == STATUS_CONFIRMED and p_moe is not None:
+            if p_moe not in new_moe_nos and p_triple not in new_triples:
+                raise ValueError(
+                    f"既存の確定事例（国内{p_moe}例目 {pc.get('municipality')} {pc.get('species')}）が新データから消失しました"
+                )
+        if status == STATUS_NEGATIVE:
+            if (p_moe is not None and p_moe not in new_moe_nos) or (
+                p_moe is None and p_triple not in new_triples
+            ):
+                raise ValueError(
+                    f"既存の陰性・判定不能事例（{pc.get('municipality')} {pc.get('collection_date')} {pc.get('species')}）が新データから消失しました"
+                )
+
+    if len(new_cases) < len(prev_cases):
+        raise ValueError(
+            f"事例総数が前回より減少しました ({len(prev_cases)}件 -> {len(new_cases)}件)。既存データを保護して中断します"
         )
 
-    records = build_records(pref.rows, moe.rows if moe else [])
-    centers = load_municipalities()
-    attach_municipality_markers(records, centers)
 
-    data = {
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
-        "pref_updated_at": pref.as_of or "不明",
-        "moe_as_of": moe_as_of or "不明",
-        "pref_source": PREF_URL,
-        "moe_source_page": MOE_PAGE_URL,
-        "moe_source_pdf": moe_url,
-        "total_records": len(records),
-        "records": records,
+def compute_canonical_hash(meta: dict[str, Any], cases: list[dict[str, Any]]) -> str:
+    """Hash substantive data excluding checked_at and updated_at."""
+    meta_for_hash = {
+        k: v for k, v in meta.items() if k not in ("checked_at", "updated_at")
+    }
+    raw = json.dumps(
+        {"meta": meta_for_hash, "cases": cases},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def load_and_validate_geojson(geojson_path: Path) -> dict[str, Any]:
+    """Load iwate_municipalities.geojson and verify all 33 Iwate municipalities."""
+    with geojson_path.open("r", encoding="utf-8") as f:
+        gj = json.load(f)
+    features = gj.get("features")
+    if not isinstance(features, list) or len(features) != 33:
+        raise ValueError(
+            f"{geojson_path.name} の地物数が33ではありません: {len(features) if isinstance(features, list) else 'invalid'}"
+        )
+    found: dict[str, str] = {}
+    for ft in features:
+        props = ft.get("properties") or {}
+        code = str(props.get("code", "")).strip()
+        name = str(props.get("name", "")).strip()
+        found[code] = name
+    if found != IWATE_MUNICIPALITIES:
+        raise ValueError(f"{geojson_path.name} の市町村コード・名称が岩手県33市町村と一致しません")
+    return gj
+
+
+def _replace_marker_block(html: str, name: str, js_assignment: str) -> str:
+    pattern = re.compile(
+        rf"/\*\s*{name}_START\s*\*/[\s\S]*?/\*\s*{name}_END\s*\*/",
+        re.MULTILINE,
+    )
+    if not pattern.search(html):
+        raise ValueError(f"テンプレートHTMLに /* {name}_START */ .. /* {name}_END */ が見つかりません")
+    safe_js = js_assignment.replace("</", "<\\/")
+    replacement = f"/* {name}_START */\n{safe_js}\n/* {name}_END */"
+    return pattern.sub(lambda _: replacement, html, count=1)
+
+
+def render_index_html(
+    template_path: Path,
+    cases: list[dict[str, Any]],
+    meta: dict[str, Any],
+    geojson: dict[str, Any],
+) -> str:
+    template = template_path.read_text(encoding="utf-8")
+    data_js = "const DATA = " + json.dumps(cases, ensure_ascii=False, separators=(",", ":")) + ";"
+    meta_js = "const META = " + json.dumps(meta, ensure_ascii=False, separators=(",", ":")) + ";"
+    geo_js = (
+        "const IWATE_GEOJSON = "
+        + json.dumps(geojson, ensure_ascii=False, separators=(",", ":"))
+        + ";"
+    )
+    html = _replace_marker_block(template, "DATA", data_js)
+    html = _replace_marker_block(html, "META", meta_js)
+    html = _replace_marker_block(html, "GEOJSON", geo_js)
+    return html
+
+
+def run_monitor(
+    work_dir: Path,
+    pref_html_path: Path | None = None,
+    moe_index_html_path: Path | None = None,
+    moe_pdf_path: Path | None = None,
+    moe_as_of_override: str | None = None,
+    moe_pdf_url_override: str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Execute one full fetch -> parse -> reconcile -> validate -> atomic-write cycle."""
+    data_json_path = work_dir / DATA_JSON_NAME
+    state_json_path = work_dir / STATE_JSON_NAME
+    manual_path = work_dir / MANUAL_OVERRIDES_NAME
+    geojson_path = work_dir / GEOJSON_NAME
+    template_path = work_dir / TEMPLATE_HTML_NAME
+    output_html_path = work_dir / OUTPUT_HTML_NAME
+
+    # Fallback to repo template/geojson when running in isolated test work_dir without copies
+    if not geojson_path.exists() and (SCRIPT_DIR / GEOJSON_NAME).exists():
+        geojson_path = SCRIPT_DIR / GEOJSON_NAME
+    if not template_path.exists() and (SCRIPT_DIR / TEMPLATE_HTML_NAME).exists():
+        template_path = SCRIPT_DIR / TEMPLATE_HTML_NAME
+
+    # 1. Load previous data/state and read-only manual overrides
+    prev_cases: list[dict[str, Any]] = []
+    prev_meta: dict[str, Any] = {}
+    if data_json_path.exists():
+        prev_doc = json.loads(data_json_path.read_text(encoding="utf-8"))
+        prev_cases = prev_doc.get("cases", [])
+        prev_meta = prev_doc.get("meta", {})
+
+    prev_state: dict[str, Any] = {}
+    if state_json_path.exists():
+        prev_state = json.loads(state_json_path.read_text(encoding="utf-8"))
+
+    manual_overrides = _load_manual_overrides(manual_path)
+    geojson = load_and_validate_geojson(geojson_path)
+
+    # 2. Fetch & parse Iwate Prefecture HTML
+    if pref_html_path is not None:
+        pref_html = pref_html_path.read_text(encoding="utf-8")
+    else:
+        logger.info("Fetching Iwate Prefecture page: %s", IWATE_PREF_URL)
+        pref_html = fetch_text(IWATE_PREF_URL)
+    pref_data = parse_iwate_pref_html(pref_html, source_url=IWATE_PREF_URL)
+
+    # 3. Fetch & parse MOE index + PDF
+    if moe_pdf_path is not None:
+        moe_pdf_bytes = moe_pdf_path.read_bytes()
+        if moe_index_html_path is not None:
+            idx_info = parse_moe_index_html(
+                moe_index_html_path.read_text(encoding="utf-8"), base_url=MOE_INDEX_URL
+            )
+            moe_pdf_url = moe_pdf_url_override or idx_info["pdf_url"]
+            moe_as_of_label = moe_as_of_override or idx_info["as_of_label"]
+            moe_as_of_full = moe_as_of_override or idx_info["as_of_full"]
+        else:
+            moe_pdf_url = moe_pdf_url_override or "https://www.env.go.jp/content/000438579.pdf"
+            moe_as_of_label = moe_as_of_override or "12月11日現在"
+            moe_as_of_full = moe_as_of_override or "令和8年12月11日現在"
+    else:
+        if moe_index_html_path is not None:
+            moe_index_html = moe_index_html_path.read_text(encoding="utf-8")
+        else:
+            logger.info("Fetching MOE index page: %s", MOE_INDEX_URL)
+            moe_index_html = fetch_text(MOE_INDEX_URL)
+        idx_info = parse_moe_index_html(moe_index_html, base_url=MOE_INDEX_URL)
+        moe_pdf_url = moe_pdf_url_override or idx_info["pdf_url"]
+        moe_as_of_label = moe_as_of_override or idx_info["as_of_label"]
+        moe_as_of_full = moe_as_of_override or idx_info["as_of_full"]
+        logger.info("Fetching MOE PDF: %s (%s)", moe_pdf_url, moe_as_of_label)
+        moe_pdf_bytes = fetch_bytes(moe_pdf_url)
+
+    moe_data = parse_moe_pdf(
+        moe_pdf_bytes, source_pdf_url=moe_pdf_url, as_of_label=moe_as_of_label
+    )
+
+    # 4. Merge & validate fail-safe invariants
+    cases = merge_sources(pref_data, moe_data, prev_cases, manual_overrides)
+    validate_against_previous(cases, prev_cases)
+
+    # 5. Build summary & metadata
+    confirmed_cnt = sum(1 for c in cases if c["status"] == STATUS_CONFIRMED)
+    pending_cnt = sum(1 for c in cases if c["status"] == STATUS_PENDING)
+    negative_cnt = sum(1 for c in cases if c["status"] == STATUS_NEGATIVE)
+    detected_munis = len({c["municipality_code"] for c in cases})
+
+    now_iso = now_jst_iso()
+    meta: dict[str, Any] = {
+        "season": "令和8年シーズン（2026〜2027）",
+        "pref_source_url": pref_data["source_url"],
+        "pref_updated_raw": pref_data["updated_raw"],
+        "pref_updated_label": pref_data["updated_label"],
+        "pref_updated_date": pref_data["updated_date"],
+        "moe_index_url": MOE_INDEX_URL,
+        "moe_pdf_url": moe_pdf_url,
+        "moe_as_of_label": moe_as_of_label,
+        "moe_as_of_full": moe_as_of_full,
+        "moe_total_national_rows": moe_data["total_national_rows"],
+        "municipality_count": len(IWATE_MUNICIPALITIES),
+        "summary": {
+            "total": len(cases),
+            "confirmed": confirmed_cnt,
+            "pending": pending_cnt,
+            "negative": negative_cnt,
+            "detected_municipalities": detected_munis,
+        },
+        "updated_at": now_iso,
+        "checked_at": now_iso,
     }
 
-    prev_cases = prev_json.get("records", []) if prev_json else []
-    if not outputs_consistent and prev_cases:
-        prev_cases = []
+    data_hash = compute_canonical_hash(meta, cases)
+    prev_hash = prev_state.get("data_hash")
+    data_changed = (data_hash != prev_hash) or (not data_json_path.exists())
 
-    final_html = render_html(data)
-    data_hash = compute_data_hash(data)
-    state = {
-        "pref_hash": pref_hash,
-        "moe_hash": moe_hash,
-        "moe_url": moe_url,
-        "pref_updated_at": pref.as_of or "不明",
-        "moe_as_of": moe_as_of or "不明",
-        "total_records": len(records),
+    if not data_changed and prev_meta.get("updated_at"):
+        meta["updated_at"] = prev_meta["updated_at"]
+
+    # Render HTML BEFORE writing any file (so template errors never cause partial writes)
+    html_out = render_index_html(template_path, cases, meta, geojson)
+
+    output_doc = {"meta": meta, "cases": cases}
+    state_doc = {
         "data_hash": data_hash,
-        "last_updated": data["updated_at"],
+        "case_count": len(cases),
+        "pref_updated_label": meta["pref_updated_label"],
+        "moe_as_of_label": meta["moe_as_of_label"],
+        "moe_pdf_url": meta["moe_pdf_url"],
+        "updated_at": meta["updated_at"],
+        "checked_at": meta["checked_at"],
     }
 
-    write_outputs_atomically(data, final_html, state)
-    logger.info("出力完了: %s / %s（件数: %d）", OUTPUT_HTML, OUTPUT_JSON, len(records))
+    # Always update checked_at across JSON, HTML, and state (atomic writes)
+    atomic_write_json(data_json_path, output_doc)
+    atomic_write_text(output_html_path, html_out)
+    atomic_write_json(state_json_path, state_doc)
 
-    changes = summarize_changes(prev_cases, records)
-    if changes:
-        logger.info("更新検知（%d件）:", len(changes))
-        for line in changes[:10]:
-            logger.info("  %s", line)
+    logger.info(
+        "Completed (changed=%s, force=%s): total=%d (confirmed=%d, pending=%d, negative=%d), "
+        "munis=%d/33, pref=%s, moe=%s, checked_at=%s",
+        data_changed,
+        force,
+        len(cases),
+        confirmed_cnt,
+        pending_cnt,
+        negative_cnt,
+        detected_munis,
+        meta["pref_updated_label"],
+        meta["moe_as_of_label"],
+        meta["checked_at"],
+    )
+    return {"changed": data_changed, "meta": meta, "cases": cases}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="岩手県 野鳥の鳥インフルエンザ検出地図 自動更新スクリプト"
+    )
+    parser.add_argument("--work-dir", type=Path, default=SCRIPT_DIR, help="作業ディレクトリ")
+    parser.add_argument("--pref-html", type=Path, default=None, help="岩手県ページHTMLのローカル写し")
+    parser.add_argument("--moe-index-html", type=Path, default=None, help="環境省ページHTMLのローカル写し")
+    parser.add_argument("--moe-pdf", type=Path, default=None, help="環境省PDFのローカル写し")
+    parser.add_argument("--moe-as-of", type=str, default=None, help="環境省データ時点の上書き文字列")
+    parser.add_argument("--moe-pdf-url", type=str, default=None, help="環境省PDF URLの上書き文字列")
+    parser.add_argument("--force", action="store_true", help="強制再生成フラグ")
+    args = parser.parse_args(argv)
+
+    try:
+        run_monitor(
+            work_dir=args.work_dir.resolve(),
+            pref_html_path=args.pref_html.resolve() if args.pref_html else None,
+            moe_index_html_path=args.moe_index_html.resolve() if args.moe_index_html else None,
+            moe_pdf_path=args.moe_pdf.resolve() if args.moe_pdf else None,
+            moe_as_of_override=args.moe_as_of,
+            moe_pdf_url_override=args.moe_pdf_url,
+            force=args.force,
+        )
+        return 0
+    except Exception as exc:
+        logger.error("Monitor failed (existing outputs preserved): %s", exc)
+        return 1
 
 
 if __name__ == "__main__":
-    setup_logger()
-    try:
-        main()
-    except Exception:
-        logger.exception("監視処理中にエラーが発生しました")
-        raise
+    raise SystemExit(main())
