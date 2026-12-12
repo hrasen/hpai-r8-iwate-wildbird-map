@@ -36,6 +36,8 @@ const CASES = [
   { name: 'iphone-320', w: 320, h: 700, mobile: true },
   { name: 'iphone-390', w: 390, h: 844, mobile: true },
   { name: 'iphone-landscape', w: 844, h: 390, mobile: true },
+  { name: 'iphone-se2-landscape', w: 667, h: 375, mobile: true },
+  { name: 'iphone-se1-landscape', w: 568, h: 320, mobile: true },
   { name: 'ipad-portrait', w: 820, h: 1180, mobile: true },
   { name: 'ipad-landscape', w: 1180, h: 820, mobile: true },
 ];
@@ -112,11 +114,18 @@ try {
           minY >= mapRect.top - 3 &&
           maxX <= mapRect.right + 3 &&
           maxY <= mapRect.bottom + 3,
+        fitsViewport:
+          minX >= -1 &&
+          minY >= -1 &&
+          maxX <= window.innerWidth + 1 &&
+          maxY <= window.innerHeight + 1,
       };
     });
 
     if (layoutCheck.overflow) problems.push('横スクロール発生');
+    if (layoutCheck.scrollY !== 0) problems.push(`初期scrollY非0 (${layoutCheck.scrollY})`);
     if (!layoutCheck.fitsMap) problems.push('岩手県全体が地図枠に収まっていない');
+    if (!layoutCheck.fitsViewport) problems.push('岩手県全体がビューポートに収まっていない');
 
     const badgeBox = await page.locator('.muni-badge-hit[data-muni-code="03201"]').boundingBox();
     if (!badgeBox) {
@@ -151,6 +160,7 @@ try {
           problems.push('ポップアップ内容不正');
         }
         if (!pop.insideMap || !pop.insideVp) problems.push('ポップアップが枠外にはみ出し');
+        if (pop.scrollY !== 0) problems.push(`ポップアップ表示後にscrollY変化 (${pop.scrollY})`);
       }
 
       const closeBox = await page.locator('#map .leaflet-popup .leaflet-popup-close-button').boundingBox();
@@ -174,8 +184,8 @@ try {
     await ctx.close();
   }
 
-  // Multi-case pick popup real-tap test on WebKit (iPhone 320px & 390px)
-  for (const c of [CASES[0], CASES[1]]) {
+  // Multi-case pick popup real-tap test on WebKit (iPhone 320px, 390px, and narrow landscape 568x320)
+  for (const c of [CASES[0], CASES[1], CASES[4]]) {
     const ctx = await browser.newContext({
       viewport: { width: c.w, height: c.h },
       hasTouch: true,

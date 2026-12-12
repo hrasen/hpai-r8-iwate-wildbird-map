@@ -279,17 +279,30 @@ def _lookup_manual_override(
     municipality_code: str,
     collection_date: str,
     species: str,
+    attr_case_key: str = "",
+    prev_key: str = "",
+    prev_manual_key: str = "",
 ) -> dict[str, Any] | None:
     cases_map = overrides.get("cases", {})
-    candidates: list[str] = []
+    raw_candidates: list[str] = []
     if moe_case_no is not None:
-        candidates.append(f"moe:{moe_case_no}")
+        raw_candidates.append(f"moe:{moe_case_no}")
     if pref_no:
-        candidates.append(f"pref:{pref_no}")
-    candidates.append(record_key)
-    candidates.append(f"{municipality_code}:{collection_date}:{normalize_compact(species)}")
+        raw_candidates.append(f"pref:{pref_no}")
+    raw_candidates.append(record_key)
+    if attr_case_key:
+        raw_candidates.append(attr_case_key)
+    if prev_key:
+        raw_candidates.append(prev_key)
+    if prev_manual_key:
+        raw_candidates.append(prev_manual_key)
+    raw_candidates.append(f"{municipality_code}:{collection_date}:{normalize_compact(species)}")
 
-    for k in candidates:
+    seen: set[str] = set()
+    for k in raw_candidates:
+        if not k or k in seen:
+            continue
+        seen.add(k)
         entry = cases_map.get(k)
         if isinstance(entry, dict):
             links = entry.get("links") or []
@@ -345,6 +358,18 @@ def _find_previous_case(
             if pc.get("pref_no") == pref_no and pc.get("municipality_code") == municipality_code:
                 used_prev_indices.add(idx)
                 return pc
+    # 4. Matching pref_no + collection_date + species (municipality discrepancy / correction)
+    if pref_no:
+        for idx, pc in enumerate(prev_cases):
+            if idx in used_prev_indices:
+                continue
+            if (
+                pc.get("pref_no") == pref_no
+                and pc.get("collection_date") == collection_date
+                and normalize_compact(pc.get("species")) == sp_norm
+            ):
+                used_prev_indices.add(idx)
+                return pc
     return None
 
 
@@ -379,7 +404,27 @@ def merge_sources(
                 matched_pref_indices.add(p_idx)
                 break
 
-    # Pass 1b: (municipality_code, collection_date, normalized species) 1-to-1 in order
+    # Pass 1b: moe_pref_case_no == pref_no AND same (collection_date, species) even if municipality differs
+    for m_idx, m_row in enumerate(moe_rows):
+        if m_idx in moe_to_pref:
+            continue
+        m_pno = m_row.get("moe_pref_case_no")
+        if m_pno is None:
+            continue
+        m_sp = normalize_compact(m_row["species"])
+        for p_idx, p_row in enumerate(pref_rows):
+            if p_idx in matched_pref_indices:
+                continue
+            if (
+                str(m_pno) == p_row.get("pref_no")
+                and m_row["collection_date"] == p_row["collection_date"]
+                and m_sp == normalize_compact(p_row["species"])
+            ):
+                moe_to_pref[m_idx] = p_idx
+                matched_pref_indices.add(p_idx)
+                break
+
+    # Pass 2a: (municipality_code, collection_date, normalized species) 1-to-1 in order
     for m_idx, m_row in enumerate(moe_rows):
         if m_idx in moe_to_pref:
             continue
@@ -400,6 +445,37 @@ def merge_sources(
                 moe_to_pref[m_idx] = p_idx
                 matched_pref_indices.add(p_idx)
                 break
+
+    # Pass 2b: Unique attribute match (collection_date, normalized species, positive_count) when municipality differs
+    rem_moe_by_attr: dict[tuple[str, str, int | None], list[int]] = {}
+    for m_idx, m_row in enumerate(moe_rows):
+        if m_idx in moe_to_pref:
+            continue
+        attr_key = (
+            m_row["collection_date"],
+            normalize_compact(m_row["species"]),
+            m_row.get("positive_count"),
+        )
+        rem_moe_by_attr.setdefault(attr_key, []).append(m_idx)
+
+    rem_pref_by_attr: dict[tuple[str, str, int | None], list[int]] = {}
+    for p_idx, p_row in enumerate(pref_rows):
+        if p_idx in matched_pref_indices:
+            continue
+        attr_key = (
+            p_row["collection_date"],
+            normalize_compact(p_row["species"]),
+            p_row.get("positive_count"),
+        )
+        rem_pref_by_attr.setdefault(attr_key, []).append(p_idx)
+
+    for attr_key, m_indices in rem_moe_by_attr.items():
+        p_indices = rem_pref_by_attr.get(attr_key, [])
+        if len(m_indices) == 1 and len(p_indices) == 1:
+            m_idx = m_indices[0]
+            p_idx = p_indices[0]
+            moe_to_pref[m_idx] = p_idx
+            matched_pref_indices.add(p_idx)
 
     for m_idx, m_row in enumerate(moe_rows):
         p_idx = moe_to_pref.get(m_idx)
@@ -482,10 +558,11 @@ def merge_sources(
         triple = (municipality_code, collection_date, normalize_compact(species))
         triple_counter[triple] = triple_counter.get(triple, 0) + 1
         seq = triple_counter[triple]
+        attr_case_key = f"case:{municipality_code}:{collection_date}:{normalize_compact(species)}:{seq}"
         if moe_case_no is not None:
             record_key = f"moe:{moe_case_no}"
         else:
-            record_key = f"case:{municipality_code}:{collection_date}:{normalize_compact(species)}:{seq}"
+            record_key = attr_case_key
 
         # Test & zone summary fields (source-faithful; empty stays empty)
         rapid_test_result = (
@@ -533,6 +610,12 @@ def merge_sources(
             zone_lifted_raw = ""
 
         discrepancies = _compute_discrepancies(p_row, m_row)
+        prev_key = str(prev_match.get("key") or "") if prev_match else ""
+        prev_manual_key = (
+            str((prev_match.get("manual") or {}).get("matched_key") or "")
+            if prev_match
+            else ""
+        )
         manual = _lookup_manual_override(
             manual_overrides,
             record_key,
@@ -541,6 +624,9 @@ def merge_sources(
             municipality_code,
             collection_date,
             species,
+            attr_case_key=attr_case_key,
+            prev_key=prev_key,
+            prev_manual_key=prev_manual_key,
         )
 
         records.append(
@@ -554,7 +640,7 @@ def merge_sources(
                 "municipality_code": municipality_code,
                 "species": species,
                 "sample_type": m_row["sample_type"] if m_row else "",
-                "is_rare_species": bool(m_row["is_rare_species"]) if m_row else False,
+                "is_rare_species": m_row["is_rare_species"] if m_row else None,
                 "rare_species_raw": m_row["rare_species_raw"] if m_row else "",
                 "positive_count": positive_count,
                 "positive_count_raw": positive_count_raw,
@@ -608,10 +694,56 @@ def merge_sources(
     return records
 
 
+def _find_matching_new_case(
+    prev_case: dict[str, Any],
+    new_cases: list[dict[str, Any]],
+    used_new_indices: set[int],
+) -> dict[str, Any] | None:
+    """Match a previous case to a new case 1-to-1 for regression checks."""
+    p_moe = prev_case.get("moe_case_no")
+    p_pref = str(prev_case.get("pref_no") or "")
+    p_muni = prev_case.get("municipality_code")
+    p_date = prev_case.get("collection_date")
+    p_sp = normalize_compact(prev_case.get("species"))
+
+    if p_moe is not None:
+        for idx, nc in enumerate(new_cases):
+            if idx in used_new_indices:
+                continue
+            if nc.get("moe_case_no") == p_moe:
+                used_new_indices.add(idx)
+                return nc
+
+    for idx, nc in enumerate(new_cases):
+        if idx in used_new_indices:
+            continue
+        if (
+            nc.get("municipality_code") == p_muni
+            and nc.get("collection_date") == p_date
+            and normalize_compact(nc.get("species")) == p_sp
+        ):
+            used_new_indices.add(idx)
+            return nc
+
+    if p_pref:
+        for idx, nc in enumerate(new_cases):
+            if idx in used_new_indices:
+                continue
+            if (
+                str(nc.get("pref_no") or "") == p_pref
+                and nc.get("collection_date") == p_date
+                and normalize_compact(nc.get("species")) == p_sp
+            ):
+                used_new_indices.add(idx)
+                return nc
+
+    return None
+
+
 def validate_against_previous(
     new_cases: list[dict[str, Any]], prev_cases: list[dict[str, Any]]
 ) -> None:
-    """Fail-safe check: prevent silent loss of existing confirmed/negative cases or count drops."""
+    """Fail-safe check: prevent silent loss of existing cases, MOE source regression, or count drops."""
     if not prev_cases:
         return
 
@@ -620,6 +752,7 @@ def validate_against_previous(
         (c["municipality_code"], c["collection_date"], normalize_compact(c["species"]))
         for c in new_cases
     }
+    used_new_indices: set[int] = set()
 
     for pc in prev_cases:
         status = pc.get("status")
@@ -640,6 +773,19 @@ def validate_against_previous(
             ):
                 raise ValueError(
                     f"既存の陰性・判定不能事例（{pc.get('municipality')} {pc.get('collection_date')} {pc.get('species')}）が新データから消失しました"
+                )
+
+        prev_presence = pc.get("source_presence")
+        if prev_presence in ("both", "moe"):
+            matched_nc = _find_matching_new_case(pc, new_cases, used_new_indices)
+            if matched_nc is None:
+                raise ValueError(
+                    f"既出の環境省公表事例（{pc.get('municipality')} {pc.get('collection_date')} {pc.get('species')}）が新データから消失しました"
+                )
+            new_presence = matched_nc.get("source_presence")
+            if new_presence not in ("both", "moe"):
+                raise ValueError(
+                    f"既出事例（{pc.get('municipality')} {pc.get('collection_date')} {pc.get('species')}）で環境省公表データが欠損しました（{prev_presence} -> {new_presence}）"
                 )
 
     if len(new_cases) < len(prev_cases):
@@ -799,7 +945,16 @@ def run_monitor(
     confirmed_cnt = sum(1 for c in cases if c["status"] == STATUS_CONFIRMED)
     pending_cnt = sum(1 for c in cases if c["status"] == STATUS_PENDING)
     negative_cnt = sum(1 for c in cases if c["status"] == STATUS_NEGATIVE)
-    detected_munis = len({c["municipality_code"] for c in cases})
+    detected_munis_set = {
+        c["municipality_code"]
+        for c in cases
+        if c["status"] in (STATUS_CONFIRMED, STATUS_PENDING)
+    }
+    listed_munis_set = {c["municipality_code"] for c in cases}
+    negative_only_munis_set = listed_munis_set - detected_munis_set
+    detected_munis = len(detected_munis_set)
+    negative_only_munis = len(negative_only_munis_set)
+    listed_munis = len(listed_munis_set)
 
     now_iso = now_jst_iso()
     meta: dict[str, Any] = {
@@ -820,6 +975,8 @@ def run_monitor(
             "pending": pending_cnt,
             "negative": negative_cnt,
             "detected_municipalities": detected_munis,
+            "negative_only_municipalities": negative_only_munis,
+            "listed_municipalities": listed_munis,
         },
         "updated_at": now_iso,
         "checked_at": now_iso,

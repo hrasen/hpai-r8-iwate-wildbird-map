@@ -354,12 +354,16 @@ def _is_moe_data_row(cells: list[str], col_map: dict[str, int]) -> bool:
     return valid_case and valid_date and valid_pref
 
 
-def _parse_rare_species(raw: str) -> bool:
-    """Only '○'/'〇'/'◯'/'該当' means rare species; 'ー'/'－'/empty is strictly False."""
+def _parse_rare_species(raw: str) -> bool | None:
+    """3-state rare species parser: True ('○'/'該当'), False (explicit 'ー'/'－'/'非該当'), None (empty/unpublished)."""
     c = normalize_compact(raw)
-    if not c or is_empty_or_dash(c):
+    if not c:
+        return None
+    if c in {"○", "〇", "◯", "◎", "該当"} or c.startswith("該当"):
+        return True
+    if is_empty_or_dash(c) or c in {"非該当", "対象外", "×", "✕", "なし"}:
         return False
-    return c in {"○", "〇", "◯", "◎", "該当"} or c.startswith("該当")
+    return None
 
 
 def parse_moe_pdf(
@@ -416,18 +420,33 @@ def parse_moe_pdf(
                     cells = [normalize_text(c) for c in row]
                     if not any(cells):
                         continue
+                    pref_idx = active_col_map["prefecture"]
+                    is_iwate_row = (
+                        len(cells) > pref_idx
+                        and normalize_compact(cells[pref_idx]) == "岩手県"
+                    )
                     if not _is_moe_data_row(cells, active_col_map):
+                        if is_iwate_row:
+                            raise ValueError(
+                                f"環境省PDF {page_idx}ページ目の岩手県行で必須項目（事例番号・回収日等）が欠損または解析不能です: {cells!r}"
+                            )
                         continue
 
                     total_national_rows += 1
-                    pref = normalize_compact(cells[active_col_map["prefecture"]])
+                    pref = normalize_compact(cells[pref_idx])
                     if pref != "岩手県":
                         continue
 
                     muni_raw = normalize_compact(cells[active_col_map["municipality"]])
                     species_raw = normalize_text(cells[active_col_map["species"]])
-                    if not muni_raw or not species_raw:
-                        continue
+                    if is_empty_or_dash(muni_raw):
+                        raise ValueError(
+                            f"環境省PDF {page_idx}ページ目の岩手県行で市町村が空欄または解析不能です: {cells!r}"
+                        )
+                    if is_empty_or_dash(species_raw):
+                        raise ValueError(
+                            f"環境省PDF {page_idx}ページ目の岩手県行で種名が空欄または解析不能です: {cells!r}"
+                        )
 
                     municipality, municipality_code = normalize_municipality(muni_raw)
                     case_no_raw = normalize_compact(cells[active_col_map["case_no"]])

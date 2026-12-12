@@ -16,10 +16,12 @@
       "confirmed": 0,
       "pending": 1,
       "negative": 0,
-      "detected_municipalities": 1
+      "detected_municipalities": 1,
+      "negative_only_municipalities": 0,
+      "listed_municipalities": 1
     },
-    "updated_at": "2026-12-12T09:34:53+09:00",
-    "checked_at": "2026-12-12T09:37:42+09:00"
+    "updated_at": "2026-12-12T09:56:15+09:00",
+    "checked_at": "2026-12-12T09:58:19+09:00"
   },
   "cases": [
     {

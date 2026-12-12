@@ -152,18 +152,161 @@ def test_1_primary_sources(tmp: Path) -> None:
     print("[PASS] (1) Primary source copies parsed & reconciled accurately (Morioka 1 case, no guessing)")
 
 
+def _iter_polygon_rings(geom: dict[str, Any]) -> list[list[list[list[float]]]]:
+    """Return list of polygons, each polygon being [exterior_ring, hole1, ...]."""
+    gtype = geom.get("type")
+    coords = geom.get("coordinates") or []
+    if gtype == "Polygon":
+        return [coords]
+    if gtype == "MultiPolygon":
+        return coords
+    raise ValueError(f"Unsupported geometry type: {gtype}")
+
+
+def _ring_bbox(ring: list[list[float]]) -> tuple[float, float, float, float]:
+    xs = [p[0] for p in ring]
+    ys = [p[1] for p in ring]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _bboxes_overlap(
+    b1: tuple[float, float, float, float], b2: tuple[float, float, float, float]
+) -> bool:
+    return not (b1[2] < b2[0] or b2[2] < b1[0] or b1[3] < b2[1] or b2[3] < b1[1])
+
+
+def _orient(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> float:
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+def _segments_strictly_cross(
+    p1: list[float], p2: list[float], p3: list[float], p4: list[float]
+) -> bool:
+    """Return True if open segments (p1,p2) and (p3,p4) properly cross in their interiors."""
+    if max(p1[0], p2[0]) <= min(p3[0], p4[0]) or max(p3[0], p4[0]) <= min(p1[0], p2[0]):
+        return False
+    if max(p1[1], p2[1]) <= min(p3[1], p4[1]) or max(p3[1], p4[1]) <= min(p1[1], p2[1]):
+        return False
+    o1 = _orient(p1[0], p1[1], p2[0], p2[1], p3[0], p3[1])
+    o2 = _orient(p1[0], p1[1], p2[0], p2[1], p4[0], p4[1])
+    o3 = _orient(p3[0], p3[1], p4[0], p4[1], p1[0], p1[1])
+    o4 = _orient(p3[0], p3[1], p4[0], p4[1], p2[0], p2[1])
+    eps = 1e-13
+    return ((o1 > eps and o2 < -eps) or (o1 < -eps and o2 > eps)) and (
+        (o3 > eps and o4 < -eps) or (o3 < -eps and o4 > eps)
+    )
+
+
+def _check_ring_self_intersection(ring: list[list[float]]) -> bool:
+    """Return True if a closed ring has any non-adjacent segment crossing."""
+    n = len(ring) - 1 if len(ring) >= 2 and ring[0] == ring[-1] else len(ring)
+    if n < 4:
+        return False
+    segs = [(ring[i], ring[(i + 1) % n]) for i in range(n)]
+    bboxes = [
+        (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
+        for a, b in segs
+    ]
+    for i in range(n):
+        bi = bboxes[i]
+        a1, a2 = segs[i]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            bj = bboxes[j]
+            if bi[2] <= bj[0] or bj[2] <= bi[0] or bi[3] <= bj[1] or bj[3] <= bi[1]:
+                continue
+            if _segments_strictly_cross(a1, a2, segs[j][0], segs[j][1]):
+                return True
+    return False
+
+
 def test_2_geojson_33_municipalities() -> None:
-    """(2) All 33 Iwate municipalities GeoJSON validation & template source attribution."""
+    """(2) All 33 Iwate municipalities GeoJSON topology/validity & template source attribution."""
     gj = iwate_monitor.load_and_validate_geojson(ROOT / iwate_monitor.GEOJSON_NAME)
     assert len(gj["features"]) == 33
+    assert gj.get("source") == "国土数値情報 行政区域データ（N03-2023, 2023年1月1日時点）"
+
+    # Pure-Python self-intersection & pairwise crossing checks (always runs even without shapely)
+    feature_rings: list[tuple[str, str, tuple[float, float, float, float], list[list[list[float]]]]] = []
     for ft in gj["features"]:
+        code = ft["properties"]["code"]
+        name = ft["properties"]["name"]
         assert ft["geometry"]["type"] in ("Polygon", "MultiPolygon")
         assert ft["geometry"]["coordinates"]
+        polys = _iter_polygon_rings(ft["geometry"])
+        ext_rings: list[list[list[float]]] = []
+        f_minx = f_miny = float("inf")
+        f_maxx = f_maxy = float("-inf")
+        for poly in polys:
+            for r_idx, ring in enumerate(poly):
+                assert len(ring) >= 4, f"{name} ({code}): ring too short"
+                assert not _check_ring_self_intersection(ring), (
+                    f"{name} ({code}): self-intersecting ring detected"
+                )
+                rb = _ring_bbox(ring)
+                f_minx = min(f_minx, rb[0])
+                f_miny = min(f_miny, rb[1])
+                f_maxx = max(f_maxx, rb[2])
+                f_maxy = max(f_maxy, rb[3])
+                if r_idx == 0:
+                    ext_rings.append(ring)
+        feature_rings.append((code, name, (f_minx, f_miny, f_maxx, f_maxy), ext_rings))
+
+    for i in range(len(feature_rings)):
+        c1, n1, b1, rings1 = feature_rings[i]
+        for j in range(i + 1, len(feature_rings)):
+            c2, n2, b2, rings2 = feature_rings[j]
+            if not _bboxes_overlap(b1, b2):
+                continue
+            for r1 in rings1:
+                rb1 = _ring_bbox(r1)
+                for r2 in rings2:
+                    if not _bboxes_overlap(rb1, _ring_bbox(r2)):
+                        continue
+                    n_r1 = len(r1) - 1 if r1[0] == r1[-1] else len(r1)
+                    n_r2 = len(r2) - 1 if r2[0] == r2[-1] else len(r2)
+                    for a in range(n_r1):
+                        p1, p2 = r1[a], r1[(a + 1) % n_r1]
+                        for b in range(n_r2):
+                            p3, p4 = r2[b], r2[(b + 1) % n_r2]
+                            assert not _segments_strictly_cross(p1, p2, p3, p4), (
+                                f"Overlap crossing between {n1} ({c1}) and {n2} ({c2})"
+                            )
+
+    # Full Shapely validity & 528-pair intersection area check when Shapely is available
+    shapely_checked = False
+    try:
+        from shapely.geometry import shape as shp_shape  # type: ignore
+        from shapely.validation import explain_validity  # type: ignore
+
+        geoms = []
+        for ft in gj["features"]:
+            g = shp_shape(ft["geometry"])
+            assert g.is_valid, (
+                f"Shapely invalid geometry {ft['properties']['name']}: {explain_validity(g)}"
+            )
+            geoms.append((ft["properties"]["code"], ft["properties"]["name"], g))
+        for i in range(len(geoms)):
+            for j in range(i + 1, len(geoms)):
+                if geoms[i][2].intersects(geoms[j][2]):
+                    ov = geoms[i][2].intersection(geoms[j][2]).area
+                    assert ov <= 1e-12, (
+                        f"Overlap area > 0 between {geoms[i][1]} and {geoms[j][1]}: {ov}"
+                    )
+        shapely_checked = True
+    except ImportError:
+        pass
+
     tpl = (ROOT / iwate_monitor.TEMPLATE_HTML_NAME).read_text(encoding="utf-8")
     assert "国土数値情報" in tpl and "N03-2023" in tpl
     assert "国土地理院" in tpl
     assert "L.circle(" not in tpl, "Template must never draw L.circle for surveillance zones"
-    print("[PASS] (2) All 33 Iwate municipalities GeoJSON & source attributions verified")
+    assert "素手で触らず" not in tpl, "Template must not use '素手で触らず'"
+    assert "触らずに" in tpl, "Template must use Iwate Prefecture's wording '触らずに'"
+    print(
+        f"[PASS] (2) All 33 Iwate municipalities GeoJSON valid (0 self-intersections, 0 overlaps, shapely={shapely_checked}) & attributions verified"
+    )
 
 
 def test_3_new_cases_added(tmp: Path) -> None:
@@ -457,7 +600,79 @@ def test_8_failsafes(tmp: Path) -> None:
         assert rc != 0
         assert snapshot_bytes(w) == before
 
-    print("[PASS] (8) All 6 fail-safe scenarios exited non-zero and kept outputs byte-identical")
+    # 8g: Real primary PDF page 4 Morioka row with ONLY species cell emptied -> non-zero & outputs unchanged
+    import pdfplumber as real_pdfplumber
+
+    w_p = tmp / "t8_partial"
+    w_p.mkdir()
+    iwate_monitor.run_monitor(
+        work_dir=w_p,
+        pref_html_path=PRIMARY_PREF_HTML,
+        moe_pdf_path=PRIMARY_MOE_PDF,
+        moe_as_of_override="12月11日現在",
+    )
+    before_p = snapshot_bytes(w_p)
+
+    extracted_pages: list[list[list[list[str | None]]]] = []
+    with real_pdfplumber.open(PRIMARY_MOE_PDF) as real_pdf:
+        for pg in real_pdf.pages:
+            tbls = pg.extract_tables() or []
+            extracted_pages.append(tbls)
+
+    mutated = False
+    for tbl in extracted_pages[-1]:
+        for row in tbl:
+            if row and any(c and "盛岡" in str(c) for c in row):
+                # Empty ONLY the species column (index 6 in MOE 17-col table)
+                row[6] = ""
+                mutated = True
+    assert mutated, "Failed to locate Morioka row on page 4 of primary MOE PDF"
+
+    mock_pages = []
+    for tbls in extracted_pages:
+        pg_mock = MagicMock()
+        pg_mock.extract_tables.return_value = tbls
+        mock_pages.append(pg_mock)
+    mock_partial_pdf = MagicMock()
+    mock_partial_pdf.pages = mock_pages
+    mock_partial_pdf.__enter__.return_value = mock_partial_pdf
+    mock_partial_pdf.__exit__.return_value = False
+
+    with patch("iwate_parse.pdfplumber.open", return_value=mock_partial_pdf):
+        rc = iwate_monitor.main(
+            [
+                "--work-dir",
+                str(w_p),
+                "--pref-html",
+                str(PRIMARY_PREF_HTML),
+                "--moe-pdf",
+                str(PRIMARY_MOE_PDF),
+            ]
+        )
+        assert rc != 0, "Expected non-zero exit when Iwate species cell is empty in MOE PDF"
+        assert snapshot_bytes(w_p) == before_p, "Outputs modified after empty species cell failure"
+
+    # 8h: source_presence regression both -> pref (count stays 1, MOE Iwate row dropped) -> non-zero & outputs unchanged
+    mock_no_iwate = make_mock_pdf_from_rows(
+        [
+            ["1例⽬", "11/2", "秋⽥県", "1例⽬", "由利本荘市", "死亡野⿃", "ハシブトガラス", "ー", "2", "ー", "ー", "H5亜型", "H5亜型⾼病原性", "11/6", "H5N1亜型⾼病原性", "11/6", "12/12予定"],
+        ]
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=mock_no_iwate):
+        rc = iwate_monitor.main(
+            [
+                "--work-dir",
+                str(w_p),
+                "--pref-html",
+                str(PRIMARY_PREF_HTML),
+                "--moe-pdf",
+                str(dummy_pdf),
+            ]
+        )
+        assert rc != 0, "Expected non-zero exit when source_presence regresses both -> pref"
+        assert snapshot_bytes(w_p) == before_p, "Outputs modified after both -> pref regression"
+
+    print("[PASS] (8) All 8 fail-safe scenarios (incl. empty species & both->pref regression) exited non-zero and kept outputs byte-identical")
 
 
 def test_9_checked_at_only_update(tmp: Path) -> None:
@@ -495,6 +710,198 @@ def test_9_checked_at_only_update(tmp: Path) -> None:
     print("[PASS] (9) No-change re-run updated checked_at only across JSON, HTML, and state")
 
 
+def test_10_municipality_discrepancy(tmp: Path) -> None:
+    """(10) Pref vs MOE municipality name discrepancy reconciles into 1 case (both numbered & unnumbered)."""
+    # 10a: Numbered case (Pref No.1 = 滝沢市, MOE Iwate #1 = 盛岡市)
+    w1 = tmp / "t10a"
+    w1.mkdir()
+    pref_html = make_pref_html(
+        "令和8年12月14日",
+        pref_row_html("1", "12月9日", "滝沢市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定"),
+    )
+    pref_path = w1 / "pref.html"
+    pref_path.write_text(pref_html, encoding="utf-8")
+    dummy_pdf = w1 / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    mock_pdf = make_mock_pdf_from_rows(
+        [
+            ["60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定"],
+        ]
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf):
+        res = iwate_monitor.run_monitor(
+            work_dir=w1, pref_html_path=pref_path, moe_pdf_path=dummy_pdf, moe_as_of_override="12月14日現在"
+        )
+    assert len(res["cases"]) == 1, f"Expected 1 merged case, got {len(res['cases'])}"
+    c = res["cases"][0]
+    assert c["municipality"] == "盛岡市"
+    assert c["source_presence"] == "both"
+    assert "municipality" in c["discrepancies"]
+    assert c["discrepancies"]["municipality"]["pref"] == "滝沢市"
+    assert c["discrepancies"]["municipality"]["moe"] == "盛岡市"
+
+    # 10b: Unnumbered pending case (Pref No.1 = 滝沢市, MOE 疑い事例 = 盛岡市)
+    w2 = tmp / "t10b"
+    w2.mkdir()
+    pref_path2 = w2 / "pref.html"
+    pref_path2.write_text(
+        make_pref_html(
+            "令和8年12月10日",
+            pref_row_html("1", "12月9日", "滝沢市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", ""),
+        ),
+        encoding="utf-8",
+    )
+    dummy_pdf2 = w2 / "dummy.pdf"
+    dummy_pdf2.write_bytes(b"%PDF-1.4")
+    mock_pdf2 = make_mock_pdf_from_rows(
+        [
+            ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定"],
+        ]
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf2):
+        res2 = iwate_monitor.run_monitor(
+            work_dir=w2, pref_html_path=pref_path2, moe_pdf_path=dummy_pdf2, moe_as_of_override="12月11日現在"
+        )
+    assert len(res2["cases"]) == 1, f"Expected 1 merged pending case, got {len(res2['cases'])}"
+    c2 = res2["cases"][0]
+    assert c2["municipality"] == "盛岡市"
+    assert c2["discrepancies"]["municipality"]["pref"] == "滝沢市"
+    assert c2["discrepancies"]["municipality"]["moe"] == "盛岡市"
+    print("[PASS] (10) Municipality discrepancy merged into 1 case with discrepancies['municipality'] (numbered & unnumbered)")
+
+
+def test_11_rare_species_three_state(tmp: Path) -> None:
+    """(11) is_rare_species 3-state: True ('○'), False ('ー'), None (Pref-only or MOE blank -> 未公表)."""
+    w = tmp / "t11"
+    w.mkdir()
+    pref_path = w / "pref.html"
+    pref_path.write_text(
+        make_pref_html(
+            "令和8年12月15日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", "")
+            + pref_row_html("2", "12月12日", "一関市", "ハシブトガラス", "1", "陽性", "", "", "12月13日", ""),
+        ),
+        encoding="utf-8",
+    )
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    # Case 1 (盛岡市) has blank rare_species cell in MOE; Case 2 (一関市) is Pref-only
+    mock_pdf = make_mock_pdf_from_rows(
+        [
+            ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "", "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定"],
+        ]
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf):
+        res = iwate_monitor.run_monitor(
+            work_dir=w, pref_html_path=pref_path, moe_pdf_path=dummy_pdf, moe_as_of_override="12月15日現在"
+        )
+    by_muni = {c["municipality"]: c for c in res["cases"]}
+    assert by_muni["盛岡市"]["is_rare_species"] is None, "Blank MOE rare_species must be None"
+    assert by_muni["一関市"]["is_rare_species"] is None, "Pref-only rare_species must be None"
+    html_out = (w / iwate_monitor.OUTPUT_HTML_NAME).read_text(encoding="utf-8")
+    assert '"is_rare_species":null' in html_out
+    assert "formatRareSpecies" in html_out and "未公表" in html_out
+    print("[PASS] (11) Rare species 3-state (True / False / None -> 未公表) verified")
+
+
+def test_12_manual_override_inherited_on_promotion(tmp: Path) -> None:
+    """(12) Manual override registered under pending attr key 'case:...' survives promotion to 'moe:60'."""
+    w = tmp / "t12"
+    w.mkdir()
+    manual_path = w / iwate_monitor.MANUAL_OVERRIDES_NAME
+    manual_path.write_text(
+        json.dumps(
+            {
+                "cases": {
+                    "case:03201:2026-12-09:オオハクチョウ:1": {
+                        "note": "疑い時点で登録した手動確認注記。",
+                        "links": [{"label": "報道発表", "url": "https://www.pref.iwate.jp/note.pdf"}],
+                        "verified_at": "2026-12-11",
+                    }
+                }
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    orig_bytes = manual_path.read_bytes()
+
+    # Step 1: Pending run
+    r1 = iwate_monitor.run_monitor(
+        work_dir=w,
+        pref_html_path=PRIMARY_PREF_HTML,
+        moe_pdf_path=PRIMARY_MOE_PDF,
+        moe_as_of_override="12月11日現在",
+    )
+    assert r1["cases"][0]["key"] == "case:03201:2026-12-09:オオハクチョウ:1"
+    assert r1["cases"][0]["manual"] is not None
+    assert r1["cases"][0]["manual"]["note"] == "疑い時点で登録した手動確認注記。"
+
+    # Step 2: Promoted to confirmed domestic #60
+    pref_path = w / "pref_promoted.html"
+    pref_path.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定"),
+        ),
+        encoding="utf-8",
+    )
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    mock_pdf = make_mock_pdf_from_rows(
+        [
+            ["60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定"],
+        ]
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf):
+        r2 = iwate_monitor.run_monitor(
+            work_dir=w, pref_html_path=pref_path, moe_pdf_path=dummy_pdf, moe_as_of_override="12月14日現在"
+        )
+    c2 = r2["cases"][0]
+    assert c2["key"] == "moe:60"
+    assert c2["manual"] is not None, "Manual override lost after promotion to moe:60!"
+    assert c2["manual"]["note"] == "疑い時点で登録した手動確認注記。"
+    assert manual_path.read_bytes() == orig_bytes
+    print("[PASS] (12) Manual override under pending 'case:...' key inherited after promotion to 'moe:60'")
+
+
+def test_13_municipality_summary_scope(tmp: Path) -> None:
+    """(13) Municipality summary distinguishes confirmed/pending vs negative-only municipalities."""
+    w = tmp / "t13"
+    w.mkdir()
+    pref_path = w / "pref.html"
+    pref_path.write_text(
+        make_pref_html(
+            "令和8年12月16日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定")
+            + pref_row_html("2", "12月12日", "盛岡市", "マガモ", "1", "陽性", "", "", "12月13日", "")
+            + pref_row_html("3", "12月14日", "滝沢市", "ハシブトガラス", "1", "陽性", "", "", "12月15日", ""),
+        ),
+        encoding="utf-8",
+    )
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    mock_pdf = make_mock_pdf_from_rows(
+        [
+            ["60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー", "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定"],
+            ["疑い\n事例", "12/12", "岩⼿県", "疑い\n事例", "盛岡市", "死亡野⿃", "マガモ", "ー", "1", "簡易陽性", "12/13", "検査中", "検査中", "検査中", "検査中", "12/13", "1/9予定"],
+            ["疑い\n事例", "12/14", "岩⼿県", "疑い\n事例", "滝沢市", "死亡野⿃", "ハシブトガラス", "ー", "1", "簡易陽性", "12/15", "検査中", "検査中", "検査中", "検査中", "12/15", "1/11予定"],
+            ["－", "12/15", "岩⼿県", "－", "宮古市", "死亡野⿃", "カルガモ", "ー", "1", "簡易陽性", "12/15", "陰性", "陰性（⾼病原性でない）", "12/16", "陰性（⾼病原性でない）", "12/15", "12/16解除"],
+        ]
+    )
+    with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf):
+        res = iwate_monitor.run_monitor(
+            work_dir=w, pref_html_path=pref_path, moe_pdf_path=dummy_pdf, moe_as_of_override="12月16日現在"
+        )
+    s = res["meta"]["summary"]
+    assert s["detected_municipalities"] == 2, f"Expected 2 detected munis, got {s}"
+    assert s["negative_only_municipalities"] == 1, f"Expected 1 negative-only muni, got {s}"
+    assert s["listed_municipalities"] == 3, f"Expected 3 listed munis, got {s}"
+    print("[PASS] (13) Summary municipality counts verified (detected=2, negative_only=1, listed=3)")
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="iwate-verify-"))
     try:
@@ -507,7 +914,11 @@ def main() -> int:
         test_7_manual_overrides_preserved(tmp)
         test_8_failsafes(tmp)
         test_9_checked_at_only_update(tmp)
-        print("=== ALL 9 BACKEND VERIFICATION SCENARIOS PASSED ===")
+        test_10_municipality_discrepancy(tmp)
+        test_11_rare_species_three_state(tmp)
+        test_12_manual_override_inherited_on_promotion(tmp)
+        test_13_municipality_summary_scope(tmp)
+        print("=== ALL 13 BACKEND VERIFICATION SCENARIOS PASSED ===")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

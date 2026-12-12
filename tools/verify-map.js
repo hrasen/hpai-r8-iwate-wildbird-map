@@ -78,12 +78,70 @@ function buildMultiCaseFixture() {
   return tmpFile;
 }
 
+// Build a synthetic fixture with municipality/count/zone discrepancies, unpublished rare species, and negative-only muni
+function buildDiscrepancyFixture() {
+  const baseCase = jsonData.cases[0];
+  const discCase = {
+    ...baseCase,
+    key: 'moe:60',
+    status: 'confirmed',
+    status_label: '高病原性確定',
+    moe_case_no: 60,
+    moe_case_no_raw: '60例目',
+    pref_no: '1',
+    discrepancies: {
+      municipality: { label: '市町村', pref: '滝沢市', moe: '盛岡市' },
+      positive_count: { label: '陽性羽数（陽性個体数）', pref: '2羽', moe: '1羽' },
+      zone_lifted: { label: '重点区域 解除日', pref: '1月5日予定', moe: '1月6日予定' },
+    },
+  };
+  const rareUnpubCase = {
+    ...baseCase,
+    key: 'case:03209:2026-12-12:ハシブトガラス:1',
+    status: 'pending',
+    status_label: '検査中・疑い',
+    collection_date: '2026-12-12',
+    collection_date_display: '12月12日',
+    municipality: '一関市',
+    municipality_code: '03209',
+    species: 'ハシブトガラス',
+    is_rare_species: null,
+    rare_species_raw: '',
+    source_presence: 'pref',
+    moe_raw: null,
+    discrepancies: {},
+  };
+  const negOnlyCase = {
+    ...baseCase,
+    key: 'case:03202:2026-12-13:カルガモ:1',
+    status: 'negative',
+    status_label: '陰性・判定不能',
+    collection_date: '2026-12-13',
+    collection_date_display: '12月13日',
+    municipality: '宮古市',
+    municipality_code: '03202',
+    species: 'カルガモ',
+    is_rare_species: false,
+    discrepancies: {},
+  };
+  const dataJs = 'const DATA = ' + JSON.stringify([discCase, rareUnpubCase, negOnlyCase]).replace(/<\//g, '<\\/') + ';';
+  const fixtureHtml = html.replace(
+    /\/\* DATA_START \*\/[\s\S]*?\/\* DATA_END \*\//,
+    `/* DATA_START */\n${dataJs}\n/* DATA_END */`
+  );
+  const tmpFile = path.join(os.tmpdir(), `iwate-disc-fixture-${Date.now()}.html`);
+  fs.writeFileSync(tmpFile, fixtureHtml, 'utf8');
+  return tmpFile;
+}
+
 const VIEWPORTS = [
   { name: 'pc-1280x800', w: 1280, h: 800, touch: false },
   { name: 'ipad-portrait', w: 820, h: 1180, touch: true },
   { name: 'ipad-landscape', w: 1180, h: 820, touch: true },
   { name: 'iphone-portrait', w: 390, h: 844, touch: true },
   { name: 'iphone-landscape', w: 844, h: 390, touch: true },
+  { name: 'iphone-se2-landscape', w: 667, h: 375, touch: true },
+  { name: 'iphone-se1-landscape', w: 568, h: 320, touch: true },
   { name: 'mobile-320', w: 320, h: 700, touch: true },
 ];
 
@@ -91,6 +149,7 @@ const VIEWPORTS = [
   const { chromium } = loadPlaywright();
   const browser = await chromium.launch({ headless: true });
   const multiFixture = buildMultiCaseFixture();
+  const discFixture = buildDiscrepancyFixture();
 
   try {
     const targetUrl = pathToFileURL(htmlPath).href;
@@ -132,6 +191,11 @@ const VIEWPORTS = [
           minY >= mapRect.top - 3 &&
           maxX <= mapRect.right + 3 &&
           maxY <= mapRect.bottom + 3;
+        const fitsViewport =
+          minX >= -1 &&
+          minY >= -1 &&
+          maxX <= window.innerWidth + 1 &&
+          maxY <= window.innerHeight + 1;
 
         const bodyText = document.body.innerText;
         const hasPrefTs = bodyText.includes('岩手県 令和8年');
@@ -139,27 +203,36 @@ const VIEWPORTS = [
         const hasChecked = bodyText.includes('最終確認:');
         const hasGsi = bodyText.includes('国土地理院');
         const hasN03 = bodyText.includes('国土数値情報') && bodyText.includes('N03-2023');
-        const hasNotice = bodyText.includes('広域振興局') && !!document.querySelector('a[href*="1060670"]');
+        const hasNotice =
+          bodyText.includes('触らずに') &&
+          !bodyText.includes('素手で触らず') &&
+          bodyText.includes('広域振興局') &&
+          !!document.querySelector('a[href*="1060670"]');
+        const hasScopeLabel = bodyText.includes('検出市町村数（確定・検査中）');
 
         return {
           overflow,
+          scrollY: window.scrollY,
           scrollWidth: document.documentElement.scrollWidth,
           clientWidth: document.documentElement.clientWidth,
           polygonCount: paths.length,
           circles,
           fitsMap,
+          fitsViewport,
           mapRect: { l: mapRect.left, t: mapRect.top, r: mapRect.right, b: mapRect.bottom },
           polyBox: { minX, minY, maxX, maxY },
-          hasPrefTs, hasMoeTs, hasChecked, hasGsi, hasN03, hasNotice,
+          hasPrefTs, hasMoeTs, hasChecked, hasGsi, hasN03, hasNotice, hasScopeLabel,
         };
       });
 
       assert.equal(check.overflow, false, `${vp.name}: horizontal overflow ${check.scrollWidth} > ${check.clientWidth}`);
+      assert.equal(check.scrollY, 0, `${vp.name}: unexpected initial scrollY=${check.scrollY}`);
       assert.equal(check.polygonCount, 33, `${vp.name}: expected 33 polygons, got ${check.polygonCount}`);
       assert.equal(check.circles, 0, `${vp.name}: unexpected <circle> elements on map`);
       assert.equal(check.fitsMap, true, `${vp.name}: Iwate polygons exceed #map ${JSON.stringify(check.polyBox)} vs ${JSON.stringify(check.mapRect)}`);
+      assert.equal(check.fitsViewport, true, `${vp.name}: Iwate polygons exceed viewport (${vp.w}x${vp.h}) ${JSON.stringify(check.polyBox)}`);
       assert(check.hasPrefTs && check.hasMoeTs && check.hasChecked, `${vp.name}: missing timestamp pills`);
-      assert(check.hasGsi && check.hasN03 && check.hasNotice, `${vp.name}: missing attribution or notice links`);
+      assert(check.hasGsi && check.hasN03 && check.hasNotice && check.hasScopeLabel, `${vp.name}: missing attribution, notice wording, or scope label`);
 
       // Tap/click Morioka badge and verify popup fits inside #map and closes cleanly
       const badge = page.locator('.muni-badge-hit[data-muni-code="03201"]');
@@ -176,6 +249,7 @@ const VIEWPORTS = [
         const cr = closeBtn.getBoundingClientRect();
         return {
           open: true,
+          scrollY: window.scrollY,
           text: wrap.innerText,
           insideMap:
             wr.left >= mapRect.left - 1 &&
@@ -189,6 +263,7 @@ const VIEWPORTS = [
         };
       });
       assert.equal(popupCheck.open, true, `${vp.name}: popup did not open`);
+      assert.equal(popupCheck.scrollY, 0, `${vp.name}: scrollY jumped to ${popupCheck.scrollY} after popup open`);
       assert(popupCheck.text.includes('盛岡市') && popupCheck.text.includes('オオハクチョウ'), `${vp.name}: popup content mismatch`);
       assert.equal(popupCheck.insideMap, true, `${vp.name}: popup overflows #map`);
       assert.equal(popupCheck.insideViewport, true, `${vp.name}: popup overflows viewport`);
@@ -233,10 +308,53 @@ const VIEWPORTS = [
     console.log('[PASS] Chromium multi-case fixture: .leaflet-popup.pick opens, selects 2nd case, closes cleanly');
     await multiCtx.close();
 
+    // Discrepancy + unpublished rare species + negative-only municipality DOM rendering test
+    const discCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false });
+    const discPage = await discCtx.newPage();
+    const discErrors = [];
+    discPage.on('pageerror', e => discErrors.push(e.message));
+    discPage.on('console', m => { if (m.type() === 'error') discErrors.push(m.text()); });
+
+    await discPage.goto(pathToFileURL(discFixture).href, { waitUntil: 'domcontentloaded' });
+    await discPage.waitForFunction(() => document.querySelectorAll('#map svg path.leaflet-interactive').length === 33);
+    await discPage.waitForTimeout(300);
+
+    const summaryText = await discPage.locator('#summary').innerText();
+    assert(summaryText.includes('2 / 33'), `Expected 2 / 33 detected munis, got: ${summaryText}`);
+    assert(summaryText.includes('検出市町村数（確定・検査中）'), `Missing scope label in summary: ${summaryText}`);
+    assert(summaryText.includes('陰性のみ 1市町村'), `Missing negative-only note in summary: ${summaryText}`);
+
+    const tableText = await discPage.locator('#table').innerText();
+    assert(tableText.includes('県公表: 滝沢市') && tableText.includes('環境省公表: 盛岡市'), `Table missing municipality discrepancy: ${tableText}`);
+
+    await discPage.locator('.muni-badge-hit[data-muni-code="03201"]').click();
+    await discPage.waitForTimeout(250);
+    const discPopupText = await discPage.locator('#map .leaflet-popup .leaflet-popup-content-wrapper').innerText();
+    const discDetailText = await discPage.locator('#detail').innerText();
+    for (const [label, txt] of [['popup', discPopupText], ['detail', discDetailText]]) {
+      assert(txt.includes('県公表') && txt.includes('環境省公表'), `${label} missing source labels`);
+      assert(txt.includes('滝沢市') && txt.includes('盛岡市'), `${label} missing municipality discrepancy values`);
+      assert(txt.includes('2羽') && txt.includes('1羽'), `${label} missing positive_count discrepancy values`);
+      assert(txt.includes('1月5日予定') && txt.includes('1月6日予定'), `${label} missing zone_lifted discrepancy values`);
+    }
+
+    // Click Ichinoseki row (is_rare_species: null -> 未公表, not 非該当)
+    await discPage.locator('#table tbody tr[data-key="case:03209:2026-12-12:ハシブトガラス:1"]').click();
+    await discPage.waitForTimeout(250);
+    const unpubPopupText = await discPage.locator('#map .leaflet-popup .leaflet-popup-content-wrapper').innerText();
+    const unpubDetailText = await discPage.locator('#detail').innerText();
+    assert(unpubPopupText.includes('希少種: 未公表') && !unpubPopupText.includes('希少種: 非該当'), `Popup rare species mismatch: ${unpubPopupText}`);
+    assert(unpubDetailText.includes('国内希少種') && unpubDetailText.includes('未公表') && !unpubDetailText.includes('非該当'), `Detail rare species mismatch: ${unpubDetailText}`);
+
+    assert.deepStrictEqual(discErrors, [], `Discrepancy fixture errors: ${discErrors.join('; ')}`);
+    console.log('[PASS] Chromium discrepancy/rare-species/summary fixture: DOM renders 県公表/環境省公表, 未公表, and 陰性のみ 1市町村');
+    await discCtx.close();
+
     console.log('=== ALL CHROMIUM VERIFICATION CHECKS PASSED ===');
   } finally {
     await browser.close();
     try { fs.unlinkSync(multiFixture); } catch {}
+    try { fs.unlinkSync(discFixture); } catch {}
   }
 })().catch(err => {
   console.error('FAIL:', err);

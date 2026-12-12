@@ -729,6 +729,7 @@ svg.leaflet-image-layer.leaflet-interactive path {
   }
   .stat .num { font-size: 21px; font-weight: 700; line-height: 1.2; }
   .stat .label { font-size: 11px; color: #475569; margin-top: 2px; }
+  .stat .stat-sub { font-size: 10px; color: #64748b; margin-top: 1px; }
   .stat.confirmed .num { color: #dc2626; }
   .stat.pending .num { color: #d97706; }
   .stat.negative .num { color: #475569; }
@@ -1058,18 +1059,48 @@ svg.leaflet-image-layer.leaflet-interactive path {
     .detail dl { grid-template-columns: 5.5em minmax(0, 1fr); }
   }
 
-  /* Short landscape viewports (e.g. iPhone landscape 844x390) */
-  @media (min-width: 768px) and (max-height: 520px) {
-    header { padding-top: calc(4px + env(safe-area-inset-top)); padding-bottom: 4px; }
-    header h1 { font-size: 15px; }
+  /* Short landscape viewports (e.g. iPhone landscape 844x390, 667x375, 568x320) */
+  @media (max-height: 520px) and (min-width: 480px) {
+    body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+    header {
+      padding: calc(4px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) 4px calc(10px + env(safe-area-inset-left));
+    }
+    header h1 { font-size: 14px; }
     header p { display: none; }
-    .timestamps { margin-top: 3px; gap: 5px; }
-    .ts { font-size: 11px; padding: 2px 6px; }
-    .summary { padding-top: 4px; padding-bottom: 4px; gap: 6px; }
-    .stat { padding: 3px 8px; display: flex; gap: 6px; align-items: baseline; }
-    .stat .num { font-size: 16px; }
-    .stat .label { font-size: 10px; margin-top: 0; }
-    footer { font-size: 10px; padding-top: 3px; padding-bottom: calc(3px + env(safe-area-inset-bottom)); }
+    .timestamps { margin-top: 2px; gap: 4px; }
+    .ts { font-size: 10px; padding: 2px 6px; }
+    .summary {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      padding: 3px calc(10px + env(safe-area-inset-right)) 3px calc(10px + env(safe-area-inset-left));
+      gap: 5px;
+    }
+    .stat { padding: 2px 6px; display: flex; gap: 4px; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
+    .stat .num { font-size: 14px; }
+    .stat .label { font-size: 9px; margin-top: 0; }
+    .stat .stat-sub { font-size: 9px; margin-top: 0; }
+    #layout { flex-direction: row; flex: 1; height: auto; min-height: 0; }
+    #map-frame { flex: 1.45; height: auto; min-height: 0; }
+    #map-credit { font-size: 9px; line-height: 1.2; padding: 2px 5px; max-height: 22px; overflow-y: auto; }
+    #map .leaflet-popup-content { margin: 6px 38px 6px 8px; font-size: 12px; line-height: 1.35; }
+    .pick-hint { display: none; }
+    .pick-list { margin-top: 4px; }
+    .pick-list li { margin-top: 4px; }
+    .pick-list button { padding: 4px 8px; font-size: 12px; line-height: 1.25; }
+    #sidebar {
+      flex: 1;
+      min-width: 210px;
+      max-width: 46%;
+      border-left: 1px solid #d8dee6;
+      border-top: none;
+      padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+    }
+    footer {
+      font-size: 9px;
+      line-height: 1.25;
+      padding: 2px calc(10px + env(safe-area-inset-right)) calc(2px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left));
+      max-height: 26px;
+      overflow-y: auto;
+    }
   }
 </style>
 </head>
@@ -1118,7 +1149,7 @@ svg.leaflet-image-layer.leaflet-interactive path {
       <ul>
         <li>岩手県の一覧表は<strong>簡易検査または遺伝子検査で陽性のもののみ</strong>掲載されます。遺伝子検査等で陰性・判定不能になると県表から削除されることがありますが、本サイトでは環境省の公表表を正として記録を保持します。</li>
         <li>鳥インフルエンザウイルスは、感染した鳥との濃密な接触等の特殊な場合を除き、通常では人に感染しないと考えられているため、過度に心配する必要はありません。</li>
-        <li>死んだ野鳥や衰弱した野鳥を見つけたら、<strong>素手で触らず</strong>最寄りの広域振興局等へ連絡してください。</li>
+        <li>死んだ野鳥や衰弱した野鳥を見つけたら<strong>触らずに</strong>、最寄りの広域振興局等へ連絡してください。</li>
       </ul>
       <div class="notice-links">
         <a href="https://www.pref.iwate.jp/kurashikankyou/shizen/yasei/1049896/1060670/index.html" target="_blank" rel="noopener">死亡野鳥の回収と高病原性鳥インフルエンザ調査について（連絡先案内・岩手県）</a>
@@ -1208,13 +1239,19 @@ function renderSummary() {
   const confirmed = DATA.filter(d => d.status === 'confirmed').length;
   const pending = DATA.filter(d => d.status === 'pending').length;
   const negative = DATA.filter(d => d.status === 'negative').length;
-  const munis = new Set(DATA.map(d => d.municipality_code)).size;
+  const detectedMuniSet = new Set(
+    DATA.filter(d => d.status === 'confirmed' || d.status === 'pending').map(d => d.municipality_code)
+  );
+  const listedMuniSet = new Set(DATA.map(d => d.municipality_code));
+  const detectedMunis = detectedMuniSet.size;
+  const negOnlyMunis = listedMuniSet.size - detectedMunis;
   const totalMunis = META.municipality_count || 33;
+  const negSub = negOnlyMunis > 0 ? `<div class="stat-sub">陰性のみ ${negOnlyMunis}市町村</div>` : '';
   document.getElementById('summary').innerHTML = `
     <div class="stat confirmed"><div class="num">${confirmed}件</div><div class="label">高病原性確定</div></div>
     <div class="stat pending"><div class="num">${pending}件</div><div class="label">検査中・疑い</div></div>
     <div class="stat negative"><div class="num">${negative}件</div><div class="label">陰性・判定不能</div></div>
-    <div class="stat munis"><div class="num">${munis} / ${totalMunis}</div><div class="label">検出市町村数</div></div>`;
+    <div class="stat munis"><div class="num">${detectedMunis} / ${totalMunis}</div><div class="label">検出市町村数（確定・検査中）</div>${negSub}</div>`;
 }
 
 renderTimestamps();
@@ -1343,7 +1380,7 @@ function fitIwate() {
   map.invalidateSize();
   const sz = map.getSize();
   const padLeft = sz.x <= 360 ? 48 : 54;
-  const padOther = sz.y <= 320 ? 6 : 10;
+  const padOther = sz.y <= 240 ? 4 : (sz.y <= 320 ? 6 : 10);
   map.fitBounds(iwateBounds, {
     paddingTopLeft: [padLeft, padOther],
     paddingBottomRight: [padOther, padOther],
@@ -1504,8 +1541,14 @@ function renderManualHtml(d) {
   return `<div class="manual-box"><b>補足・確認済み注記</b>${note}${links ? `<div>${links}</div>` : ''}</div>`;
 }
 
+function formatRareSpecies(d) {
+  if (d.is_rare_species === true) return '該当（国内希少野生動植物種）';
+  if (d.is_rare_species === false) return '非該当';
+  return '未公表';
+}
+
 function buildCasePopupHtml(d) {
-  const rareText = d.is_rare_species ? '該当（国内希少野生動植物種）' : '非該当';
+  const rareText = formatRareSpecies(d);
   const countText = d.positive_count != null ? `${d.positive_count}羽` : (d.positive_count_raw || '未公表');
   const prefLink = d.source_urls && d.source_urls.pref
     ? `<a href="${escHtml(d.source_urls.pref)}" target="_blank" rel="noopener">岩手県ページ</a>` : '';
@@ -1530,17 +1573,20 @@ function buildCasePopupHtml(d) {
 function showDetail(d) {
   const el = document.getElementById('detail');
   el.style.display = 'block';
-  const rareText = d.is_rare_species ? '該当（国内希少野生動植物種）' : '非該当';
+  const rareText = formatRareSpecies(d);
   const countText = d.positive_count != null ? `${d.positive_count}羽` : (d.positive_count_raw || '未公表');
   const prefUrl = (d.source_urls && d.source_urls.pref) || '';
   const moePdfUrl = (d.source_urls && d.source_urls.moe_pdf) || '';
   const moeIdxUrl = (d.source_urls && d.source_urls.moe_index) || '';
+  const muniDiffNote = (d.discrepancies && d.discrepancies.municipality)
+    ? `<span class="sub-note">県公表: ${escHtml(d.discrepancies.municipality.pref)} ／ 環境省公表: ${escHtml(d.discrepancies.municipality.moe)}</span>`
+    : '';
 
   el.innerHTML = `
     <h3>${escHtml(formatCaseTitle(d))} ${statusBadgeHtml(d.status, d.status_label)}</h3>
     <dl>
       <dt>回収日</dt><dd>${escHtml(d.collection_date)}（${escHtml(d.collection_date_display)}）</dd>
-      <dt>市町村</dt><dd>${escHtml(d.municipality)}（コード: ${escHtml(d.municipality_code)}）</dd>
+      <dt>市町村</dt><dd>${escHtml(d.municipality)}（コード: ${escHtml(d.municipality_code)}）${muniDiffNote}</dd>
       <dt>種名</dt><dd>${escHtml(d.species)}</dd>
       <dt>検体の種類</dt><dd>${escHtml(d.sample_type || '未公表')}</dd>
       <dt>国内希少種</dt><dd>${escHtml(rareText)}</dd>
@@ -1578,7 +1624,7 @@ function openPick(code, name, list) {
   }).join('');
   const html = `<div class="popup">
     <div class="popup-title">${escHtml(name)}（${list.length}件）</div>
-    <div>確認する事例を選んでください:</div>
+    <div class="pick-hint">確認する事例を選んでください:</div>
     <ul class="pick-list">${itemsHtml}</ul>
   </div>`;
 
@@ -1622,9 +1668,12 @@ function renderTable() {
   }
   tb.innerHTML = DATA.map(d => {
     const summaryResult = d.final_result || (d.pref_raw && d.pref_raw.pathogenicity_result) || d.rapid_test_result || '未公表';
+    const muniSub = (d.discrepancies && d.discrepancies.municipality)
+      ? `<span class="sub-note">県公表: ${escHtml(d.discrepancies.municipality.pref)} / 環境省公表: ${escHtml(d.discrepancies.municipality.moe)}</span>`
+      : '';
     return `<tr data-key="${escHtml(d.key)}">
       <td>${escHtml(d.collection_date_display)}</td>
-      <td>${escHtml(d.municipality)}</td>
+      <td>${escHtml(d.municipality)}${muniSub}</td>
       <td>${escHtml(d.species)}</td>
       <td>${statusBadgeHtml(d.status, d.status_label)}</td>
       <td class="col-hide-mobile">${escHtml(summaryResult)}</td>
