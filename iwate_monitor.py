@@ -28,11 +28,14 @@ from logging.handlers import TimedRotatingFileHandler
 import requests
 
 from common import (
+    compact_text,
     compute_data_hash,
     date_order_key,
+    display_date,
     is_empty_or_dash,
     municipal_key,
     normalize_date,
+    normalize_date_iso,
     normalize_text,
 )
 from iwate_parse import (
@@ -41,6 +44,7 @@ from iwate_parse import (
     extract_moe_pdf_link,
     parse_iwate_html,
     parse_moe_pdf,
+    parse_zone_text,
 )
 
 STATE_FILE = "iwate_state.json"
@@ -48,6 +52,7 @@ OUTPUT_JSON = "iwate_r8_wildbird_data.json"
 GEOJSON_FILE = "iwate_municipalities.geojson"
 TEMPLATE_HTML = "iwate_map_template.html"
 OUTPUT_HTML = "index.html"
+OVERRIDES_FILE = "manual_overrides.json"
 LOG_FILE = "iwate_monitor.log"
 LOG_BACKUP_DAYS = 30
 HEADERS = {
@@ -144,14 +149,63 @@ def compute_status(moe_row: dict | None, pref_row: dict | None) -> str:
 
 
 STATUS_LABELS = {
-    "confirmed": "高病原性確認",
-    "pending": "検査中・疑い",
+    "confirmed": "監視区域指定中",
+    "pending": "検査中",
     "negative": "陰性",
+    "lifted": "解除済",
 }
-STATUS_RANK = {"confirmed": 0, "pending": 1, "negative": 2}
+STATUS_RANK = {"confirmed": 0, "pending": 1, "negative": 2, "lifted": 3}
+
+DONE_STATUSES = {"解除済"}
 
 
-def merge_field(
+def status_code(moe_row: dict | None, pref_row: dict | None, zone_lifted_date: str = "") -> str:
+    """表示ステータスコードを返す。監視区域解除日があれば lifted にする"""
+    if compact_text(zone_lifted_date):
+        return "lifted"
+    return compute_status(moe_row, pref_row)
+
+
+def _rows_compatible(pref_row: dict, moe_row: dict) -> bool:
+    """事例番号一致で突合する前に、市町村・日付・鳥種の一致を確認する
+
+    環境省は全国番号、県は県内番号のため番号だけで突合すると別事案を
+    マージする恐れがある。どちらも情報がある項目は一致必須とし、
+    片方にしかない項目は除外条件にしない（推測でマージしない）。
+    """
+    pm = municipal_key((pref_row or {}).get("municipality", ""))
+    mm = municipal_key((moe_row or {}).get("municipality", ""))
+    if pm and mm and pm != mm:
+        return False
+    pd = normalize_date_iso((pref_row or {}).get("receive_date", ""))
+    md = normalize_date_iso((moe_row or {}).get("collect_date", ""))
+    if pd and md and pd != md:
+        return False
+    ps = normalize_text((pref_row or {}).get("species", ""))
+    ms = normalize_text((moe_row or {}).get("species", ""))
+    if ps and ms and ps != ms:
+        return False
+    return True
+
+
+def is_zone_lifted(record: dict) -> bool:
+    """監視区域が解除済みかを判定する（解除日がある、または解除ステータス）"""
+    return bool(compact_text(record.get("zone_lifted_date", ""))) or (
+        record.get("status") in DONE_STATUSES
+    )
+
+
+def _has_parenthesized_date(value: str) -> bool:
+    """『12月10日（1月6日解除）』のように括弧内に日付を含むか判定する"""
+    return bool(
+        re.search(
+            r"[（(][^（）()]*\d{1,2}\s*[/月]\s*\d{1,2}",
+            normalize_text(value),
+        )
+    )
+
+
+def merge_text_field(
     field: str,
     pref_value,
     moe_value,
@@ -159,9 +213,26 @@ def merge_field(
     transform=lambda v: normalize_text(v) if v is not None else "",
     equal=lambda a, b: a == b,
 ) -> str:
-    """県・環境省の値を1つに決める。異なる場合は両値を併記して conflicts に登録する"""
-    p = transform(pref_value) if pref_value not in (None, "") else ""
-    m = transform(moe_value) if moe_value not in (None, "") else ""
+    """県・環境省のテキスト値を1つに決める。異なる場合は両値を併記して conflicts に登録する
+
+    括弧内補足日付（『12月10日（1月6日解除）』等）を含む値は、片側だけの
+    情報を失わないため正規化で捨てず、原文のまま優先して使う。
+    """
+    pref_str = "" if pref_value is None else str(pref_value)
+    moe_str = "" if moe_value is None else str(moe_value)
+    if _has_parenthesized_date(pref_str) or _has_parenthesized_date(moe_str):
+        p_raw = normalize_text(pref_str) if pref_str else ""
+        m_raw = normalize_text(moe_str) if moe_str else ""
+        if not p_raw:
+            return m_raw
+        if not m_raw:
+            return p_raw
+        if equal(p_raw, m_raw):
+            return p_raw
+        conflicts.append(field)
+        return f"県公表: {p_raw} / 環境省公表: {m_raw}"
+    p = transform(pref_value) if pref_value is not None else ""
+    m = transform(moe_value) if moe_value is not None else ""
     if not p:
         return m
     if not m:
@@ -170,6 +241,78 @@ def merge_field(
         return p
     conflicts.append(field)
     return f"県公表: {p} / 環境省公表: {m}"
+
+
+def merge_date_field(
+    field: str,
+    pref_value,
+    moe_value,
+    conflicts: list,
+) -> tuple[str, str]:
+    """日付フィールドを突合し、(表示用, ISO) を返す
+
+    括弧内補足日付や「予定」付きの値は正規化で情報を失うため、片側に
+    しかない場合はそのまま採り、両側にある場合は ISO 正規化して比較し、
+    相違時は両値を併記して conflicts に登録する。
+    """
+    pref_str = "" if pref_value is None else str(pref_value)
+    moe_str = "" if moe_value is None else str(moe_value)
+    p_raw = normalize_text(pref_str) if pref_str else ""
+    m_raw = normalize_text(moe_str) if moe_str else ""
+    if _has_parenthesized_date(p_raw) or _has_parenthesized_date(m_raw):
+        if not p_raw:
+            return m_raw, normalize_date_iso(m_raw)
+        if not m_raw:
+            return p_raw, normalize_date_iso(p_raw)
+        if p_raw == m_raw:
+            return p_raw, normalize_date_iso(p_raw)
+        conflicts.append(field)
+        return f"県公表: {p_raw} / 環境省公表: {m_raw}", ""
+    p = normalize_date(p_raw) if p_raw else ""
+    m = normalize_date(m_raw) if m_raw else ""
+    if not p:
+        return m, normalize_date_iso(m_raw) if m_raw else ""
+    if not m:
+        return p, normalize_date_iso(p_raw) if p_raw else ""
+    if p == m:
+        return p, normalize_date_iso(p_raw) or normalize_date_iso(m_raw)
+    conflicts.append(field)
+    return (
+        f"県公表: {p} / 環境省公表: {m}",
+        normalize_date_iso(p_raw) or normalize_date_iso(m_raw),
+    )
+
+
+def merge_zone_fields(
+    pref_value, moe_value, conflicts: list
+) -> tuple[str, str, str]:
+    """重点区域フィールドを (指定日表示, 解除日表示, 解除予定) に決める
+
+    県HPの重点区域欄は『指定:12月10日 解除:1/6予定』のような複合テキスト
+    なので parse_zone_text で分解してから突合する。環境省側が空なら県の
+    解除予定も拾う。
+    """
+    p_zone = parse_zone_text(pref_value) if pref_value else {}
+    m_zone = parse_zone_text(moe_value) if moe_value else {}
+    designated, _ = merge_date_field(
+        "zone_designated",
+        p_zone.get("designated"),
+        m_zone.get("designated"),
+        conflicts,
+    )
+    lifted, _ = merge_date_field(
+        "zone_lifted",
+        p_zone.get("lifted"),
+        m_zone.get("lifted"),
+        conflicts,
+    )
+    planned = merge_text_field(
+        "zone_lifted_planned",
+        p_zone.get("lifted_planned"),
+        m_zone.get("lifted_planned"),
+        conflicts,
+    )
+    return designated, lifted, planned
 
 
 def build_records(pref_rows: list, moe_rows: list) -> list:
@@ -190,7 +333,11 @@ def build_records(pref_rows: list, moe_rows: list) -> list:
         except (TypeError, ValueError):
             no = None
         j = moe_by_no.get(no) if no is not None else None
-        if j is not None and j not in used_moe:
+        if (
+            j is not None
+            and j not in used_moe
+            and _rows_compatible(p, moe_rows[j])
+        ):
             pairs.append((i, j))
             used_pref.add(i)
             used_moe.add(j)
@@ -200,14 +347,16 @@ def build_records(pref_rows: list, moe_rows: list) -> list:
         if i in used_pref:
             continue
         pk = municipal_key(p.get("municipality", ""))
-        pd = normalize_date(p.get("receive_date", ""))
+        pd = normalize_date_iso(p.get("receive_date", ""))
         ps = normalize_text(p.get("species", ""))
         for j, m in enumerate(moe_rows):
             if j in used_moe:
                 continue
             if (
                 pk == municipal_key(m.get("municipality", ""))
-                and pd == normalize_date(m.get("collect_date", ""))
+                and pd
+                and pd == normalize_date_iso(m.get("collect_date", ""))
+                and ps
                 and ps == normalize_text(m.get("species", ""))
             ):
                 pairs.append((i, j))
@@ -228,50 +377,43 @@ def build_records(pref_rows: list, moe_rows: list) -> list:
         p = pref_rows[i] if i is not None else None
         m = moe_rows[j] if j is not None else None
         conflicts: list[str] = []
-        status = compute_status(m, p)
 
-        municipality = merge_field(
+        municipality = merge_text_field(
             "municipality",
             (p or {}).get("municipality"),
             (m or {}).get("municipality"),
             conflicts,
         )
-        species = merge_field(
+        species = merge_text_field(
             "species", (p or {}).get("species"), (m or {}).get("species"), conflicts
         )
-        date = merge_field(
-            "date",
+        date, collection_date_iso = merge_date_field(
+            "collection_date",
             (p or {}).get("receive_date"),
             (m or {}).get("collect_date"),
             conflicts,
-            transform=normalize_date,
         )
-        positive_count = merge_field(
+        positive_count = merge_text_field(
             "positive_count",
             (p or {}).get("positive_count"),
             (m or {}).get("positive_count"),
             conflicts,
             transform=lambda v: "" if v is None else str(v),
         )
-        rapid = merge_field(
+        rapid = merge_text_field(
             "rapid_result",
             (p or {}).get("rapid_result"),
             (m or {}).get("rapid_result"),
             conflicts,
         )
-        zone_desig = merge_field(
-            "zone_designated",
-            (p or {}).get("zone_designated"),
-            (m or {}).get("zone_designated"),
+        zone_desig, zone_lift, zone_planned = merge_zone_fields(
+            (p or {}).get("zone_designated")
+            if (p and (p.get("zone_designated") or p.get("zone_lifted")))
+            else None,
+            (m or {}).get("zone_designated")
+            if (m and (m.get("zone_designated") or m.get("zone_lifted")))
+            else None,
             conflicts,
-            transform=normalize_date,
-        )
-        zone_lift = merge_field(
-            "zone_lifted",
-            (p or {}).get("zone_lifted"),
-            (m or {}).get("zone_lifted"),
-            conflicts,
-            transform=normalize_date,
         )
 
         moe_case_no = m.get("moe_no") if m else None
@@ -292,30 +434,82 @@ def build_records(pref_rows: list, moe_rows: list) -> list:
         if m is not None and m.get("is_suspect") and "疑い" not in title_no:
             title_no = f"疑い {title_no}"
 
+        status = status_code(m, p, zone_lift)
+        status_label = STATUS_LABELS[status]
+
+        gene_result = merge_text_field(
+            "gene_result",
+            (p or {}).get("gene_result"),
+            (m or {}).get("gene_result_date"),
+            conflicts,
+        )
+        patho_result = merge_text_field(
+            "pathogenicity_result",
+            (p or {}).get("pathogenicity_result"),
+            (m or {}).get("pathogenicity"),
+            conflicts,
+        )
+        ha_subtype = merge_text_field(
+            "ha_subtype",
+            (p or {}).get("ha_subtype"),
+            (m or {}).get("ha_subtype"),
+            conflicts,
+        )
+        subtype = merge_text_field(
+            "subtype",
+            (p or {}).get("subtype"),
+            (m or {}).get("subtype"),
+            conflicts,
+        )
+        final_result = merge_text_field(
+            "final_result",
+            (p or {}).get("final_result"),
+            (m or {}).get("final_result"),
+            conflicts,
+        )
+        sample_type = (m or {}).get("sample_type", "")
+        rare_species = bool((m or {}).get("rare_species", ""))
+        moe_press_url = (m or {}).get("press_url", "")
+
         records.append(
             {
                 "id": f"r{idx + 1}",
-                "title_no": title_no,
+                "case_no": display_no,
                 "display_no": display_no,
                 "moe_case_no": moe_case_no,
+                "pref_case_no": pref_no,
                 "pref_no": pref_no,
+                "title_no": title_no,
+                "prefecture": "岩手県",
                 "municipality": municipality or "不明",
                 "species": species or "不明",
+                "sample_type": sample_type,
+                "is_rare_species": rare_species,
+                "collection_date": date,
+                "collection_date_iso": collection_date_iso,
                 "date": date,
+                "confirm_date": "",
+                "confirm_date_iso": "",
                 "positive_count": positive_count,
-                "status": status,
-                "status_label": STATUS_LABELS[status],
+                "positive_count_raw": positive_count,
+                "status": status_label,
+                "status_code": status,
+                "status_label": status_label,
+                "rapid_test_result": rapid,
+                "rapid_test_date": (m or {}).get("rapid_result_date", ""),
                 "rapid_result": rapid,
-                "gene_result": normalize_text((p or {}).get("gene_result", "")),
-                "pathogenicity_result": normalize_text((p or {}).get("pathogenicity_result", "")),
-                "ha_subtype": normalize_text((m or {}).get("ha_subtype", "")),
-                "final_result": normalize_text((m or {}).get("final_result", "")),
-                "subtype": normalize_text((m or {}).get("subtype", "")),
+                "gene_result": gene_result,
+                "pathogenicity_result": patho_result,
+                "ha_subtype": ha_subtype,
+                "final_result": final_result,
+                "subtype": subtype,
+                "zone_designated_date": zone_desig,
+                "zone_lifted_date": zone_lift,
                 "zone_designated": zone_desig,
                 "zone_lifted": zone_lift,
-                "zone_lifted_planned": (p or {}).get("zone_lifted_planned", "")
-                or (m or {}).get("zone_lifted_planned", ""),
+                "zone_lifted_planned": zone_planned,
                 "is_suspect": bool(m and m.get("is_suspect")),
+                "moe_press_url": moe_press_url,
                 "source": "both" if (p and m) else ("pref" if p else "moe"),
                 "conflicts": conflicts,
             }
@@ -323,8 +517,8 @@ def build_records(pref_rows: list, moe_rows: list) -> list:
 
     records.sort(
         key=lambda r: (
-            STATUS_RANK[r["status"]],
-            -date_order_key(r["date"], SEASON_START_YEAR)[1],
+            STATUS_RANK[r["status_code"]],
+            -date_order_key(r["collection_date"], SEASON_START_YEAR)[1],
             r["display_no"] or "999",
         )
     )
@@ -423,7 +617,7 @@ def validate_payload(data: dict) -> bool:
             v = r.get(f)
             if not isinstance(v, str) or not v.strip():
                 return False
-        if r.get("status") not in STATUS_LABELS:
+        if r.get("status_code") not in STATUS_LABELS:
             return False
     return True
 
@@ -547,7 +741,7 @@ def summarize_changes(prev: list, new: list) -> list[str]:
     def key(r):
         if r.get("moe_case_no") is not None:
             return f"moe:{r['moe_case_no']}"
-        return f"{r['municipality']}|{r['date']}|{r['species']}"
+        return f"{r['municipality']}|{r['collection_date']}|{r['species']}"
 
     prev_map = {key(r): r for r in prev}
     changes = []

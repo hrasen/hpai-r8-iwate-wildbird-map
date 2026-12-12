@@ -103,6 +103,10 @@ CJK_RADICAL_TRANSLATION = str.maketrans(
     }
 )
 
+# シーズン開始月（岩手県ページ注記「概ね9月頃をシーズン開始としています」）
+SEASON_START_YEAR = 2026
+SEASON_START_MONTH = 9
+
 
 def normalize_text(text: str | None) -> str:
     """全角英数・部首文字・スペース・改行を正規化して整形する"""
@@ -113,8 +117,18 @@ def normalize_text(text: str | None) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def compact_text(text: str | None) -> str:
+    """正規化の上、空白類を全て除去する（改行由来の不要な空白を詰める）"""
+    return re.sub(r"\s+", "", normalize_text(text))
+
+
 def is_empty_or_dash(value: str) -> bool:
     return not value or value in DASH_CHARS
+
+
+def season_year_for_month(month: int, season_start_year: int = SEASON_START_YEAR) -> int:
+    """月がシーズン開始月（9月）以降なら初年度、前なら翌年の年を返す"""
+    return season_start_year if month >= SEASON_START_MONTH else season_start_year + 1
 
 
 def parse_positive_count(text: str) -> int | None:
@@ -149,16 +163,25 @@ def extract_subtype(ha_subtype: str, final_result: str) -> str:
     return "不明"
 
 
+def _strip_time_fields(obj):
+    """ハッシュ算出対象から時刻系メタ（checked_at/updated_at/fetched_at）を除去する"""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_time_fields(v)
+            for k, v in obj.items()
+            if k not in ("checked_at", "updated_at", "fetched_at")
+        }
+    if isinstance(obj, list):
+        return [_strip_time_fields(v) for v in obj]
+    return obj
+
+
 def compute_data_hash(data: dict) -> str:
-    """発行データの内容（updated_at・checked_atを除く）から一意なSHA-256識別子を算出する"""
-    canonical = {
-        "pref_updated_at": data.get("pref_updated_at"),
-        "moe_as_of": data.get("moe_as_of"),
-        "pref_source": data.get("pref_source"),
-        "moe_source_pdf": data.get("moe_source_pdf"),
-        "total_records": data.get("total_records"),
-        "records": data.get("records"),
-    }
+    """データ実質内容（meta.checked_at・meta.updated_at・各レコードのfetched_atを除く）からSHA-256を算出する
+
+    「データ変化なし・checked_atのみ更新」と「実質データ変化」を正しく区別できる。
+    """
+    canonical = _strip_time_fields(data)
     raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -171,20 +194,69 @@ def municipal_key(name: str) -> str:
     return n
 
 
-def normalize_date(text: str) -> str:
-    """『12月9日』『12/9』等を 『MM-DD』 に正規化（年が明けたら次年とみなす）"""
-    n = normalize_text(text)
-    m = re.search(r"(\d{1,2})\s*[/月]\s*(\d{1,2})", n)
+def normalize_case_label(text: str) -> str:
+    """事例番号ラベルを正規化する（改行由来の空白を除去: 「疑い 事例」->「疑い事例」, 「59 例目」->「59例目」）"""
+    return compact_text(text)
+
+
+def normalize_date(
+    text: str | None,
+    season_start_year: int = SEASON_START_YEAR,
+) -> str:
+    """『12月9日』『12/9』『1/6予定』『令和8年12月9日』等から『MM-DD』を取り出す（後方互換）"""
+    iso = normalize_date_iso(text, season_start_year)
+    return iso[5:] if iso else ""
+
+
+def normalize_date_iso(
+    text: str | None,
+    season_start_year: int = SEASON_START_YEAR,
+) -> str:
+    """『12月9日』『12/9』『1/6予定』『令和8年12月9日』等から『YYYY-MM-DD』を取り出す
+
+    西暦年・令和年が書かれていればそれを優先する。書かれていなければ
+    シーズン開始月（9月）を境界に初年度/翌年を推定する（12月->初年度、1月->翌年）。
+    日付を取り出せなければ空文字を返す（推測で埋めない）。
+    """
+    compact = compact_text(text)
+    if not compact:
+        return ""
+    m = re.search(r"(\d{1,2})\s*[/月]\s*(\d{1,2})\s*日?", compact)
     if not m:
         return ""
-    return f"{int(m.group(1)):02d}-{int(m.group(2)):02d}"
+    month, day = int(m.group(1)), int(m.group(2))
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return ""
+    year = None
+    my = re.search(r"(?<!\d)(20\d{2})\s*年", compact)
+    if my:
+        year = int(my.group(1))
+    else:
+        mr = re.search(r"令和\s*(\d+)\s*年", compact)
+        if mr:
+            year = 2018 + int(mr.group(1))
+    if year is None:
+        year = season_year_for_month(month, season_start_year)
+    try:
+        return f"{year:04d}-{month:02d}-{day:02d}"
+    except (ValueError, OverflowError):
+        return ""
 
 
-def date_order_key(text: str, season_start_year: int) -> tuple:
-    """日付文字列をシーズン内で比較可能なタプルにする（11月をシーズン起点とする）"""
-    nd = normalize_date(text)
-    if not nd:
-        return (0, 0)
-    month, day = (int(x) for x in nd.split("-"))
-    year = season_start_year + 1 if month < 11 else season_start_year
-    return (year, month * 100 + day)
+def date_order_key(mmdd: str, season_start_year: int = SEASON_START_YEAR) -> tuple[int, int]:
+    """『MM-DD』をシーズン順にソート可能なキーに変換する（9月開始: 9月=0, 1月=4, ...）"""
+    m = re.search(r"(\d{1,2})\s*[/月-]\s*(\d{1,2})", normalize_text(mmdd))
+    if not m:
+        return (99, 0)
+    month, day = int(m.group(1)), int(m.group(2))
+    order = (month - SEASON_START_MONTH) % 12
+    return (order, day)
+
+
+def display_date(iso_or_md: str) -> str:
+    """『YYYY-MM-DD』『MM-DD』を『12月9日』形式の表示用文字列にする"""
+    s = compact_text(iso_or_md)
+    m = re.fullmatch(r"(?:(\d{4})[-/])?(\d{1,2})[-/](\d{1,2})", s)
+    if not m:
+        return normalize_text(iso_or_md)
+    return f"{int(m.group(2))}月{int(m.group(3))}日"
