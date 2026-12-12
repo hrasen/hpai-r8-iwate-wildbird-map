@@ -11,6 +11,7 @@ import pdfplumber
 from bs4 import BeautifulSoup
 
 from common import (
+    DASH_CHARS,
     IWATE_PREF_URL,
     MOE_INDEX_URL,
     SEASON_START_YEAR,
@@ -37,6 +38,28 @@ IWATE_EXPECTED_HEADERS = (
     "病原性検査結果",
     "監視重点区域",
 )
+
+# Sample types where species is legitimately not applicable (e.g., environmental water, feces)
+SPECIES_OPTIONAL_SAMPLE_KEYWORDS = (
+    "環境試料",
+    "環境水",
+    "水",
+    "糞便",
+    "ふん便",
+    "フン",
+)
+
+
+def _is_species_optional_sample_type(sample_type: str) -> bool:
+    if not sample_type:
+        return False
+    return any(kw in sample_type for kw in SPECIES_OPTIONAL_SAMPLE_KEYWORDS)
+
+
+def _is_dash_only(text: str | None) -> bool:
+    s = normalize_compact(text)
+    return bool(s) and all(ch in DASH_CHARS for ch in s)
+
 
 # All 17 expected column keys in MOE PDF
 MOE_REQUIRED_COLUMNS = (
@@ -438,15 +461,21 @@ def parse_moe_pdf(
                         continue
 
                     muni_raw = normalize_compact(cells[active_col_map["municipality"]])
+                    sample_type = normalize_compact(cells[active_col_map["sample_type"]])
                     species_raw = normalize_text(cells[active_col_map["species"]])
                     if is_empty_or_dash(muni_raw):
                         raise ValueError(
                             f"環境省PDF {page_idx}ページ目の岩手県行で市町村が空欄または解析不能です: {cells!r}"
                         )
                     if is_empty_or_dash(species_raw):
-                        raise ValueError(
-                            f"環境省PDF {page_idx}ページ目の岩手県行で種名が空欄または解析不能です: {cells!r}"
-                        )
+                        if _is_species_optional_sample_type(sample_type) and _is_dash_only(species_raw):
+                            species = f"該当なし（{sample_type}）"
+                        else:
+                            raise ValueError(
+                                f"環境省PDF {page_idx}ページ目の岩手県行で種名が空欄または解析不能です: {cells!r}"
+                            )
+                    else:
+                        species = species_raw
 
                     municipality, municipality_code = normalize_municipality(muni_raw)
                     case_no_raw = normalize_compact(cells[active_col_map["case_no"]])
@@ -464,7 +493,6 @@ def parse_moe_pdf(
                             f"環境省PDF 岩手県行の回収日を解析できません: {coll_raw!r}"
                         )
 
-                    sample_type = normalize_compact(cells[active_col_map["sample_type"]])
                     rare_raw = normalize_compact(cells[active_col_map["rare_species"]])
                     is_rare = _parse_rare_species(rare_raw)
 
@@ -519,7 +547,8 @@ def parse_moe_pdf(
                             "municipality": municipality,
                             "municipality_code": municipality_code,
                             "sample_type": sample_type,
-                            "species": species_raw,
+                            "species_raw": species_raw,
+                            "species": species,
                             "rare_species_raw": rare_raw,
                             "is_rare_species": is_rare,
                             "positive_count_raw": pos_raw,

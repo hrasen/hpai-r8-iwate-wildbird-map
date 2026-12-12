@@ -523,7 +523,7 @@ def test_6_discrepancies(tmp: Path) -> None:
 
     mock_pdf = make_mock_pdf_from_rows(
         [
-            ["疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "○", "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定"],
+            ["疑い\n事例", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "○", "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定"],
         ]
     )
     with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf):
@@ -2098,6 +2098,303 @@ def test_27_review5_o_duplicate_domestic_no_update(tmp: Path) -> None:
     print("[PASS] (27) REVIEW5 O: Domestic no typo duplication succeeded via moe_pref_case_no with warning and distinct keys")
 
 
+def test_28_review6_p1_unnumbered_negative_both_dashes(tmp: Path) -> None:
+    """(28) REVIEW6 P1: Confirmed #60/pref#1 + Pref No.1 -> Pref removed, MOE negative/lifted with both numbers '－' succeeds without carryover; 1-row=1-case enforced."""
+    w = tmp / "t28"
+    w.mkdir()
+    (w / iwate_monitor.MANUAL_OVERRIDES_NAME).write_text(
+        json.dumps(
+            {"cases": {"pref:1": {"note": "旧No.1専用注記", "links": [], "verified_at": "2026-12-14"}}},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    pref_1 = w / "pref1.html"
+    pref_1.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定"),
+        ),
+        encoding="utf-8",
+    )
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    moe_confirmed = [
+        "60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_confirmed])):
+        rc1 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_1), "--moe-pdf", str(dummy_pdf)])
+    assert rc1 == 0
+
+    # Stage 2: Pref removed, MOE negative + 12/14解除 + both domestic/pref case nos '－'
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月15日", ""), encoding="utf-8")
+    moe_neg_both_dash = [
+        "－", "12/9", "岩⼿県", "－", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5/H7以外",
+        "陰性\n（⾼病原性でない、その他\n⿃インフルエンザウイルス）", "12/14",
+        "陰性\n（⾼病原性でない、その他\n⿃インフルエンザウイルス）", "12/10", "12/14解除",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_neg_both_dash])):
+        rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc2 == 0, "P1: Expected exit 0 when both MOE numbers become '－' on negative/lifted row"
+    doc = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc["cases"]) == 1
+    c = doc["cases"][0]
+    assert c["status"] == common.STATUS_NEGATIVE
+    assert c["source_presence"] == "moe"
+    assert c["moe_case_no"] is None and c["moe_pref_case_no"] is None
+    assert c["pref_no"] == "", f"P1: Unnumbered negative row must not inherit pref_no: {c}"
+    assert c["pref_removed"] is False, f"P1: Unnumbered negative row must not inherit pref_removed: {c}"
+    assert c["manual"] is None, f"P1: Unnumbered negative row must not inherit pref:1 manual note: {c}"
+    assert c["zone_lifted_status"] == "解除" and c["zone_lifted_date"] == "2026-12-14"
+
+    # Sub-check 28b: 2 vanished previous numbered cases cannot BOTH be explained by 1 negative row
+    w2 = tmp / "t28b"
+    w2.mkdir()
+    pref_two = w2 / "pref_two.html"
+    pref_two.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定")
+            + pref_row_html("2", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定"),
+        ),
+        encoding="utf-8",
+    )
+    dummy_pdf2 = w2 / "dummy.pdf"
+    dummy_pdf2.write_bytes(b"%PDF-1.4")
+    moe_60 = list(moe_confirmed)
+    moe_61 = list(moe_confirmed)
+    moe_61[0] = "61例⽬"
+    moe_61[3] = "2例⽬"
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_60, moe_61])):
+        assert iwate_monitor.main(["--work-dir", str(w2), "--pref-html", str(pref_two), "--moe-pdf", str(dummy_pdf2)]) == 0
+    before = snapshot_bytes(w2)
+    pref_empty2 = w2 / "pref_empty.html"
+    pref_empty2.write_text(make_pref_html("令和8年12月15日", ""), encoding="utf-8")
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_neg_both_dash])):
+        rc_fail = iwate_monitor.main(["--work-dir", str(w2), "--pref-html", str(pref_empty2), "--moe-pdf", str(dummy_pdf2)])
+    assert rc_fail != 0, "P1: Single negative row must NOT explain 2 vanished previous cases"
+    assert snapshot_bytes(w2) == before, "P1: Output files modified on 1-row-for-2-cases failure"
+    print("[PASS] (28) REVIEW6 P1: Unnumbered negative/lifted row allowed (no pref carryover) & 1-row=1-explanation enforced")
+
+
+def test_29_review6_p2_lifted_before_negative(tmp: Path) -> None:
+    """(29) REVIEW6 P2: Pref No.1 + unnumbered MOE A -> Pref removed, MOE A still pending in result but lifted ('12/14解除') succeeds without carryover."""
+    w = tmp / "t29"
+    w.mkdir()
+    pref_1 = w / "pref1.html"
+    pref_1.write_text(
+        make_pref_html(
+            "令和8年12月10日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", ""),
+        ),
+        encoding="utf-8",
+    )
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    moe_pending = [
+        "疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_pending])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_1), "--moe-pdf", str(dummy_pdf)]) == 0
+
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月14日", ""), encoding="utf-8")
+    moe_lifted_only = list(moe_pending)
+    moe_lifted_only[16] = "12/14解除"
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_lifted_only])):
+        rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc2 == 0, "P2: Expected exit 0 when MOE row has finalized '12/14解除' even while result is still pending"
+    doc = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc["cases"]) == 1
+    c = doc["cases"][0]
+    assert c["source_presence"] == "moe"
+    assert c["zone_lifted_status"] == "解除" and c["zone_lifted_date"] == "2026-12-14"
+    assert c["pref_no"] == "" and c["pref_removed"] is False
+    print("[PASS] (29) REVIEW6 P2: Finalized zone lift ('12/14解除') explains Pref removal without carryover")
+
+
+def test_30_review6_q_no_cross_merge_new_pref_with_negative_moe(tmp: Path) -> None:
+    """(30) REVIEW6 Q: Pref No.1 vanishes as MOE A turns negative/lifted (des 12/10), while new Pref No.2 (pending, des 12/12) appears -> 2 separate cases, never cross-merged."""
+    w = tmp / "t30"
+    w.mkdir()
+    pref_1 = w / "pref1.html"
+    pref_1.write_text(
+        make_pref_html(
+            "令和8年12月10日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", ""),
+        ),
+        encoding="utf-8",
+    )
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    moe_a1 = [
+        "疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_a1])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_1), "--moe-pdf", str(dummy_pdf)]) == 0
+
+    # Stage 2: Pref No.1 removed, new Pref No.2 (pending, designated 12/12); MOE A negative + 12/14解除 (designated 12/10)
+    pref_2 = w / "pref2.html"
+    pref_2.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("2", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月12日", ""),
+        ),
+        encoding="utf-8",
+    )
+    moe_a2 = [
+        "－", "12/9", "岩⼿県", "－", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5/H7以外",
+        "陰性\n（⾼病原性でない、その他\n⿃インフルエンザウイルス）", "12/14",
+        "陰性\n（⾼病原性でない、その他\n⿃インフルエンザウイルス）", "12/10", "12/14解除",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_a2])):
+        rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_2), "--moe-pdf", str(dummy_pdf)])
+    assert rc2 == 0, "Q: Expected exit 0 when Pref No.2 (pending) and MOE A (negative) remain independent"
+    doc = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc["cases"]) == 2, f"Q: Expected 2 separate cases, got {len(doc['cases'])}: {doc['cases']}"
+    by_pres = {c["source_presence"]: c for c in doc["cases"]}
+    assert set(by_pres.keys()) == {"pref", "moe"}, f"Q: Expected separate pref & moe cases, got {by_pres.keys()}"
+    assert by_pres["pref"]["pref_no"] == "2" and by_pres["pref"]["status"] == common.STATUS_PENDING
+    assert by_pres["pref"]["zone_designated"] == "2026-12-12"
+    assert by_pres["moe"]["status"] == common.STATUS_NEGATIVE
+    assert by_pres["moe"]["pref_no"] == "" and by_pres["moe"]["pref_removed"] is False
+    assert by_pres["moe"]["zone_designated"] == "2026-12-10" and by_pres["moe"]["zone_lifted_status"] == "解除"
+    summary = doc["meta"]["summary"]
+    assert summary["confirmed"] == 0 and summary["pending"] == 1 and summary["negative"] == 1
+    assert summary["detected_municipalities"] == 1
+    assert doc["meta"]["warnings"] == [], f"Q: Unexpected warnings: {doc['meta']['warnings']}"
+    print("[PASS] (30) REVIEW6 Q: New Pref No.2 (pending) and MOE A (negative/lifted) kept strictly separate with accurate counts")
+
+
+def test_31_review6_r_promoted_duplicate_domestic_no(tmp: Path) -> None:
+    """(31) REVIEW6 R: Unnumbered MOE B promoted to confirmed with duplicate domestic no #60 (and new pref #2) succeeds with warning & distinct keys."""
+    w = tmp / "t31"
+    w.mkdir()
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月14日", ""), encoding="utf-8")
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    moe_a = [
+        "60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定",
+    ]
+    moe_b_unnum = [
+        "疑い\n事例", "12/10", "岩⼿県", "疑い\n事例", "滝沢市", "死亡野⿃", "マガモ", "ー",
+        "1", "簡易陽性", "12/11", "検査中", "検査中", "検査中", "検査中", "12/11", "1/7予定",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_a, moe_b_unnum])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)]) == 0
+
+    moe_b_dup60 = [
+        "60例⽬", "12/10", "岩⼿県", "2例⽬", "滝沢市", "死亡野⿃", "マガモ", "ー",
+        "1", "簡易陽性", "12/11", "H5亜型", "H5亜型⾼病原性", "12/15", "H5N1亜型⾼病原性", "12/11", "1/7予定",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_a, moe_b_dup60])):
+        rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc2 == 0, "R: Expected exit 0 when newly promoted row has new moe_pref_case_no=2 despite duplicate domestic #60"
+    doc = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc["cases"]) == 2
+    assert sorted(c["key"] for c in doc["cases"]) == ["moe:60", "moe:60#dup2"]
+    assert any("要確認" in msg and "国内60例目" in msg for msg in doc["meta"]["warnings"]), (
+        f"R: Missing duplicate domestic no warning: {doc['meta']['warnings']}"
+    )
+    print("[PASS] (31) REVIEW6 R: Promotion with duplicate domestic #60 and new pref #2 counted properly with warning & distinct keys")
+
+
+def test_32_review6_s_env_sample_water_dash_species(tmp: Path) -> None:
+    """(32) REVIEW6 S: MOE '環境試料（水）' row with species 'ー' accepted & rendered cleanly; wildbird rows with 'ー'/blank still rejected."""
+    w = tmp / "t32"
+    w.mkdir()
+    pref_p = w / "pref.html"
+    pref_p.write_text(
+        make_pref_html(
+            "令和8年12月10日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", ""),
+        ),
+        encoding="utf-8",
+    )
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    moe_morioka = [
+        "疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定",
+    ]
+    # Exact format of real PDF page 1 row 3 (環境試料（⽔） / species 'ー') adapted to Iwate Takizawa
+    moe_env_water = [
+        "66例⽬", "11/2", "岩⼿県", "1例⽬", "滝沢市", "環境試料（⽔）", "ー", "ー",
+        "6検体\n(うち1検体で\n検出)", "ー", "ー", "H5亜型", "H5亜型⾼病原性", "11/6",
+        "H5亜型⾼病原性\n（NA亜型確定不可）", "11/6", "12/28予定\n（野⿃52例⽬と重複）",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_env_water, moe_morioka])):
+        rc = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_p), "--moe-pdf", str(dummy_pdf)])
+    assert rc == 0, "S: Expected exit 0 for MOE environmental water sample with species 'ー'"
+    doc = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc["cases"]) == 2
+    env_case = [c for c in doc["cases"] if c["municipality"] == "滝沢市"][0]
+    assert env_case["species"] == "該当なし（環境試料(水)）", f"S: Unexpected species: {env_case['species']!r}"
+    assert env_case["moe_raw"]["species_raw"] == "ー"
+    assert env_case["status"] == common.STATUS_CONFIRMED
+    assert env_case["positive_count"] == 1
+    html_out = (w / iwate_monitor.OUTPUT_HTML_NAME).read_text(encoding="utf-8")
+    assert "該当なし（環境試料(水)）" in html_out
+
+    # Wildbird rows with 'ー' or blank species MUST still fail with exit non-zero
+    for bad_sample, bad_species in [("死亡野⿃", "ー"), ("衰弱野⿃", ""), ("", "ー")]:
+        w_bad = tmp / f"t32_bad_{len(bad_sample)}_{len(bad_species)}"
+        w_bad.mkdir()
+        d_pdf = w_bad / "dummy.pdf"
+        d_pdf.write_bytes(b"%PDF-1.4")
+        bad_row = list(moe_morioka)
+        bad_row[5] = bad_sample
+        bad_row[6] = bad_species
+        with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([bad_row])):
+            rc_bad = iwate_monitor.main(["--work-dir", str(w_bad), "--pref-html", str(pref_p), "--moe-pdf", str(d_pdf)])
+        assert rc_bad != 0, f"S: Wildbird/blank sample_type={bad_sample!r} with species={bad_species!r} MUST fail"
+    print("[PASS] (32) REVIEW6 S: Environmental water sample with species 'ー' accepted & rendered; wildbird dash/blank still rejected")
+
+
+def test_33_review6_t_unexplained_domestic_no_vanished(tmp: Path) -> None:
+    """(33) REVIEW6 T: Domestic #60 replaced by '－' while pref #1 & confirmed & 1/6予定 remain MUST fail safe and keep 3 files byte-identical."""
+    w = tmp / "t33"
+    w.mkdir()
+    pref_p = w / "pref.html"
+    pref_p.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定"),
+        ),
+        encoding="utf-8",
+    )
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    moe_confirmed = [
+        "60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_confirmed])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_p), "--moe-pdf", str(dummy_pdf)]) == 0
+    before = snapshot_bytes(w)
+
+    # Stage 2: Domestic #60 silently becomes '－' while pref #1, confirmed result, and 1/6予定 stay unchanged
+    moe_missing_domestic = list(moe_confirmed)
+    moe_missing_domestic[0] = "－"
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_missing_domestic])):
+        rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_p), "--moe-pdf", str(dummy_pdf)])
+    assert rc2 != 0, "T: Expected non-zero exit when domestic #60 vanishes unexplained despite pref #1 remaining"
+    assert snapshot_bytes(w) == before, "T: Existing 3 output files were modified on unexplained domestic no disappearance"
+    print("[PASS] (33) REVIEW6 T: Unexplained disappearance of domestic #60 rejected despite pref #1 remaining; outputs byte-identical")
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="iwate-verify-"))
     try:
@@ -2128,7 +2425,13 @@ def main() -> int:
         test_25_review5_m_pref_date_correction(tmp)
         test_26_review5_n_numbered_moe_missing_no_attr_substitution(tmp)
         test_27_review5_o_duplicate_domestic_no_update(tmp)
-        print("=== ALL 27 BACKEND VERIFICATION SCENARIOS PASSED ===")
+        test_28_review6_p1_unnumbered_negative_both_dashes(tmp)
+        test_29_review6_p2_lifted_before_negative(tmp)
+        test_30_review6_q_no_cross_merge_new_pref_with_negative_moe(tmp)
+        test_31_review6_r_promoted_duplicate_domestic_no(tmp)
+        test_32_review6_s_env_sample_water_dash_species(tmp)
+        test_33_review6_t_unexplained_domestic_no_vanished(tmp)
+        print("=== ALL 33 BACKEND VERIFICATION SCENARIOS PASSED ===")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
