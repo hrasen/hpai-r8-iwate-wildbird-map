@@ -420,47 +420,16 @@ def _rows_compatible_unnumbered(m_row: dict[str, Any], p_row: dict[str, Any]) ->
     return True
 
 
-def _cases_have_conflicting_numbers(
-    a_moe: int | None,
-    a_pref: int | None,
-    a_moe_pref: int | None,
-    b_moe: int | None,
-    b_pref: int | None,
-    b_moe_pref: int | None,
-) -> bool:
-    """Return True if two case representations carry explicit conflicting case numbers."""
-    if a_moe is not None and b_moe is not None and a_moe != b_moe:
-        return True
-    a_pnos = [n for n in (a_pref, a_moe_pref) if n is not None]
-    b_pnos = [n for n in (b_pref, b_moe_pref) if n is not None]
-    for ap in a_pnos:
-        for bp in b_pnos:
-            if ap != bp:
-                return True
-    return False
-
-
-def _match_previous_cases(
+def _match_previous_by_official_no(
     items: list[dict[str, Any]],
     prev_cases: list[dict[str, Any]],
 ) -> dict[int, dict[str, Any]]:
-    """Globally match current case items to prev_cases strictly 1-to-1 at each identification level.
+    """Match current items to prev_cases strictly 1-to-1 using official published numbers ONLY.
 
-    At every level, unmatched current items and unmatched previous items are grouped by the level's
-    identification tuple; ONLY groups with len(cur_group) == 1 and len(prev_group) == 1 (and no
-    conflicting explicit case numbers) are paired. Ambiguous multi-candidate groups are never
-    greedily matched.
-
+    Unnumbered rows are never tracked across runs. No attribute fallbacks are used.
     Levels:
-      L1:  moe_case_no
-      L2a: eff_pref + (municipality_code, collection_date, species)
-      L2b: eff_pref + (collection_date, species)
-      L3:  (muni, date, species, positive_count, sample_type, zone_designated, zone_lifted_raw, rapid_test_date_raw)
-      L4:  (muni, date, species, positive_count, sample_type, zone_designated, zone_lifted_raw)
-      L5:  (muni, date, species, positive_count, sample_type, zone_designated)
-      L6:  (muni, date, species, positive_count, sample_type)
-      L7:  (muni, date, species, positive_count)
-      L8:  (muni, date, species)
+      1. moe_case_no (strict 1-to-1, excluding conflicting moe_pref_case_no/pref_no)
+      2. moe_pref_case_no / pref_no (strict 1-to-1; handles domestic no duplication/correction)
     """
     if not items or not prev_cases:
         return {}
@@ -474,17 +443,7 @@ def _match_previous_cases(
             {
                 "raw": pc,
                 "moe": p_moe,
-                "pref": p_pref,
-                "moe_pref": p_mpref,
                 "eff_pref": p_pref if p_pref is not None else p_mpref,
-                "muni": pc.get("municipality_code") or "",
-                "date": pc.get("collection_date") or "",
-                "sp": normalize_compact(pc.get("species")),
-                "count": pc.get("positive_count"),
-                "sample_type": normalize_compact(pc.get("sample_type")),
-                "zone_designated": pc.get("zone_designated") or "",
-                "zone_lifted_raw": normalize_compact(pc.get("zone_lifted_raw")),
-                "rapid_test_date_raw": normalize_compact(pc.get("rapid_test_date_raw")),
             }
         )
 
@@ -496,17 +455,7 @@ def _match_previous_cases(
         item_meta.append(
             {
                 "moe": i_moe,
-                "pref": i_pref,
-                "moe_pref": i_mpref,
                 "eff_pref": i_pref if i_pref is not None else i_mpref,
-                "muni": it.get("municipality_code") or "",
-                "date": it.get("collection_date") or "",
-                "sp": normalize_compact(it.get("species")),
-                "count": it.get("positive_count"),
-                "sample_type": normalize_compact(it.get("sample_type")),
-                "zone_designated": it.get("zone_designated") or "",
-                "zone_lifted_raw": normalize_compact(it.get("zone_lifted_raw")),
-                "rapid_test_date_raw": normalize_compact(it.get("rapid_test_date_raw")),
             }
         )
 
@@ -514,19 +463,19 @@ def _match_previous_cases(
     used_items: set[int] = set()
     used_prev: set[int] = set()
 
-    def _run_unique_group_level(key_fn: Any) -> None:
-        cur_groups: dict[Any, list[int]] = {}
-        prev_groups: dict[Any, list[int]] = {}
+    def _run_level(key_field: str, check_pref_conflict: bool) -> None:
+        cur_groups: dict[int, list[int]] = {}
+        prev_groups: dict[int, list[int]] = {}
         for i_idx, im in enumerate(item_meta):
             if i_idx in used_items:
                 continue
-            k = key_fn(im)
+            k = im[key_field]
             if k is not None:
                 cur_groups.setdefault(k, []).append(i_idx)
         for p_idx, pm in enumerate(prev_meta):
             if p_idx in used_prev:
                 continue
-            k = key_fn(pm)
+            k = pm[key_field]
             if k is not None:
                 prev_groups.setdefault(k, []).append(p_idx)
 
@@ -536,77 +485,19 @@ def _match_previous_cases(
                 continue
             i_idx = cur_list[0]
             p_idx = prev_list[0]
-            im = item_meta[i_idx]
-            pm = prev_meta[p_idx]
-            if _cases_have_conflicting_numbers(
-                im["moe"], im["pref"], im["moe_pref"],
-                pm["moe"], pm["pref"], pm["moe_pref"],
-            ):
-                continue
-            matched[i_idx] = pm["raw"]
+            if check_pref_conflict:
+                i_ep = item_meta[i_idx]["eff_pref"]
+                p_ep = prev_meta[p_idx]["eff_pref"]
+                if i_ep is not None and p_ep is not None and i_ep != p_ep:
+                    continue
+            matched[i_idx] = prev_meta[p_idx]["raw"]
             used_items.add(i_idx)
             used_prev.add(p_idx)
 
-    # L1: moe_case_no (strict 1-to-1)
-    _run_unique_group_level(lambda m: m["moe"] if m["moe"] is not None else None)
-    # L2a: eff_pref + (muni, date, species) (strict 1-to-1)
-    _run_unique_group_level(
-        lambda m: (m["eff_pref"], m["muni"], m["date"], m["sp"])
-        if m["eff_pref"] is not None
-        else None
-    )
-    # L2b: eff_pref + (date, species) (strict 1-to-1, allows municipality correction)
-    _run_unique_group_level(
-        lambda m: (m["eff_pref"], m["date"], m["sp"])
-        if m["eff_pref"] is not None
-        else None
-    )
-    # L3: full detail including zone_lifted_raw & rapid_test_date_raw
-    _run_unique_group_level(
-        lambda m: (
-            m["muni"],
-            m["date"],
-            m["sp"],
-            m["count"],
-            m["sample_type"],
-            m["zone_designated"],
-            m["zone_lifted_raw"],
-            m["rapid_test_date_raw"],
-        )
-    )
-    # L4: detail with zone_lifted_raw
-    _run_unique_group_level(
-        lambda m: (
-            m["muni"],
-            m["date"],
-            m["sp"],
-            m["count"],
-            m["sample_type"],
-            m["zone_designated"],
-            m["zone_lifted_raw"],
-        )
-    )
-    # L5: detail with zone_designated
-    _run_unique_group_level(
-        lambda m: (
-            m["muni"],
-            m["date"],
-            m["sp"],
-            m["count"],
-            m["sample_type"],
-            m["zone_designated"],
-        )
-    )
-    # L6: detail with sample_type
-    _run_unique_group_level(
-        lambda m: (m["muni"], m["date"], m["sp"], m["count"], m["sample_type"])
-    )
-    # L7: detail with positive_count
-    _run_unique_group_level(
-        lambda m: (m["muni"], m["date"], m["sp"], m["count"])
-    )
-    # L8: core (muni, date, species)
-    _run_unique_group_level(lambda m: (m["muni"], m["date"], m["sp"]))
+    # Level 1: MOE domestic case number
+    _run_level("moe", check_pref_conflict=True)
+    # Level 2: Prefectural case number (pref_no or moe_pref_case_no)
+    _run_level("eff_pref", check_pref_conflict=False)
 
     return matched
 
@@ -859,8 +750,8 @@ def merge_sources(
             }
         )
 
-    # Global prioritized strict 1-to-1 matching against prev_cases (used ONLY for pref_removed detection)
-    prev_matches = _match_previous_cases(pair_items, prev_cases)
+    # Cross-run matching by official published numbers ONLY (used solely for numbered negative pref_removed history)
+    prev_matches = _match_previous_by_official_no(pair_items, prev_cases)
 
     # Build unified records (keys and manual overrides are assigned statelessly below)
     records: list[dict[str, Any]] = []
@@ -893,18 +784,17 @@ def merge_sources(
             pref_removed = False
         else:
             pref_listed = False
-            if prev_match and (
-                prev_match.get("pref_listed")
-                or prev_match.get("pref_removed")
-                or prev_match.get("pref_no")
+            pref_removed = False
+            has_moe_official_no = (moe_case_no is not None) or (moe_pref_case_no is not None)
+            if (
+                status == STATUS_NEGATIVE
+                and has_moe_official_no
+                and prev_match is not None
+                and (prev_match.get("pref_listed") or prev_match.get("pref_removed"))
+                and prev_match.get("pref_no")
             ):
                 pref_removed = True
-                if not pref_no and prev_match.get("pref_no"):
-                    pref_no = str(prev_match["pref_no"])
-            else:
-                pref_removed = False
-                if not pref_no and moe_pref_case_no is not None:
-                    pref_no = str(moe_pref_case_no)
+                pref_no = str(prev_match["pref_no"])
 
         # Test & zone summary fields (source-faithful; empty stays empty)
         ha_subtype = m_row["ha_subtype"] if m_row else ""
@@ -1089,88 +979,13 @@ def merge_sources(
     return records
 
 
-def _find_matching_new_case(
-    prev_case: dict[str, Any],
-    new_cases: list[dict[str, Any]],
-    used_new_indices: set[int],
-) -> dict[str, Any] | None:
-    """Match a previous case to a new case 1-to-1 for regression checks (excluding conflicting numbers)."""
-    p_moe = _parse_case_no_int(prev_case.get("moe_case_no"))
-    p_pref = _parse_case_no_int(prev_case.get("pref_no"))
-    p_mpref = _parse_case_no_int(prev_case.get("moe_pref_case_no"))
-    p_eff_pref = p_pref if p_pref is not None else p_mpref
-    p_muni = prev_case.get("municipality_code")
-    p_date = prev_case.get("collection_date")
-    p_sp = normalize_compact(prev_case.get("species"))
-    p_cnt = prev_case.get("positive_count")
-
-    def _conflicts(nc: dict[str, Any]) -> bool:
-        return _cases_have_conflicting_numbers(
-            p_moe,
-            p_pref,
-            p_mpref,
-            _parse_case_no_int(nc.get("moe_case_no")),
-            _parse_case_no_int(nc.get("pref_no")),
-            _parse_case_no_int(nc.get("moe_pref_case_no")),
-        )
-
-    if p_moe is not None:
-        for idx, nc in enumerate(new_cases):
-            if idx in used_new_indices or _conflicts(nc):
-                continue
-            if _parse_case_no_int(nc.get("moe_case_no")) == p_moe:
-                used_new_indices.add(idx)
-                return nc
-
-    if p_eff_pref is not None:
-        for idx, nc in enumerate(new_cases):
-            if idx in used_new_indices or _conflicts(nc):
-                continue
-            n_pref = _parse_case_no_int(nc.get("pref_no"))
-            n_mpref = _parse_case_no_int(nc.get("moe_pref_case_no"))
-            n_eff_pref = n_pref if n_pref is not None else n_mpref
-            if (
-                n_eff_pref == p_eff_pref
-                and nc.get("collection_date") == p_date
-                and normalize_compact(nc.get("species")) == p_sp
-            ):
-                used_new_indices.add(idx)
-                return nc
-
-    if p_cnt is not None:
-        for idx, nc in enumerate(new_cases):
-            if idx in used_new_indices or _conflicts(nc):
-                continue
-            if (
-                nc.get("municipality_code") == p_muni
-                and nc.get("collection_date") == p_date
-                and normalize_compact(nc.get("species")) == p_sp
-                and nc.get("positive_count") == p_cnt
-            ):
-                used_new_indices.add(idx)
-                return nc
-
-    for idx, nc in enumerate(new_cases):
-        if idx in used_new_indices or _conflicts(nc):
-            continue
-        if (
-            nc.get("municipality_code") == p_muni
-            and nc.get("collection_date") == p_date
-            and normalize_compact(nc.get("species")) == p_sp
-        ):
-            used_new_indices.add(idx)
-            return nc
-
-    return None
-
-
 def validate_against_previous(
     new_cases: list[dict[str, Any]], prev_cases: list[dict[str, Any]]
 ) -> None:
-    """Fail-safe check: verify every previously published MOE row and Pref row still exists.
-
-    Allows total record count to decrease ONLY when previously unmerged rows (e.g. 2 pref + 2 moe = 4)
-    are legitimately reconciled into fewer unified records (e.g. 2 both = 2) with all published rows intact.
+    """Fail-safe check using ONLY:
+      (a) Official published number presence (MOE domestic/pref no & Pref no)
+      (b) Per-source, per-(municipality_code, collection_date, species) unnumbered row counts
+          (allowing unnumbered -> newly numbered promotions).
     """
     if not prev_cases:
         return
@@ -1181,96 +996,168 @@ def validate_against_previous(
     def _has_pref_row(c: dict[str, Any]) -> bool:
         return (c.get("pref_raw") is not None) or (c.get("source_presence") in ("both", "pref"))
 
-    def _prev_match_priority(c: dict[str, Any]) -> tuple[int, int]:
-        has_moe = 0 if _parse_case_no_int(c.get("moe_case_no")) is not None else 1
-        has_pref = (
-            0
-            if (
-                _parse_case_no_int(c.get("pref_no")) is not None
-                or _parse_case_no_int(c.get("moe_pref_case_no")) is not None
-            )
-            else 1
+    def _row_triple(c: dict[str, Any], raw_key: str) -> tuple[str, str, str]:
+        raw = c.get(raw_key)
+        src = raw if isinstance(raw, dict) else c
+        return (
+            str(src.get("municipality_code") or ""),
+            str(src.get("collection_date") or ""),
+            normalize_compact(src.get("species")),
         )
-        return (has_moe, has_pref)
+
+    def _pref_no_key(val: Any) -> int | str | None:
+        s = normalize_compact(val)
+        if not s:
+            return None
+        n = _parse_case_no_int(s)
+        return n if n is not None else s
 
     prev_moe_cases = [c for c in prev_cases if _has_moe_row(c)]
     new_moe_cases = [c for c in new_cases if _has_moe_row(c)]
     prev_pref_cases = [c for c in prev_cases if _has_pref_row(c)]
     new_pref_cases = [c for c in new_cases if _has_pref_row(c)]
-    new_negative_cases = [c for c in new_cases if c.get("status") == STATUS_NEGATIVE]
 
-    new_moe_nos = {c["moe_case_no"] for c in new_moe_cases if c.get("moe_case_no") is not None}
-    new_moe_triples = {
-        (c["municipality_code"], c["collection_date"], normalize_compact(c["species"]))
-        for c in new_moe_cases
+    new_moe_nos = {
+        n for c in new_moe_cases if (n := _parse_case_no_int(c.get("moe_case_no"))) is not None
     }
-    new_all_moe_nos = {c["moe_case_no"] for c in new_cases if c.get("moe_case_no") is not None}
-    new_all_triples = {
-        (c["municipality_code"], c["collection_date"], normalize_compact(c["species"]))
-        for c in new_cases
+    new_moe_pref_nos = {
+        n for c in new_moe_cases if (n := _parse_case_no_int(c.get("moe_pref_case_no"))) is not None
+    }
+    new_pref_nos = {
+        k for c in new_pref_cases if (k := _pref_no_key(c.get("pref_no"))) is not None
     }
 
-    # 1. Existing confirmed cases (with moe_case_no) must remain in MOE rows;
-    #    existing negative cases must remain in new_cases.
-    for pc in prev_cases:
-        status = pc.get("status")
-        p_moe = pc.get("moe_case_no")
-        p_triple = (
-            pc.get("municipality_code"),
-            pc.get("collection_date"),
-            normalize_compact(pc.get("species")),
-        )
-        if status == STATUS_CONFIRMED and p_moe is not None:
-            if p_moe not in new_moe_nos and p_triple not in new_moe_triples:
-                raise ValueError(
-                    f"既存の確定事例（国内{p_moe}例目 {pc.get('municipality')} {pc.get('species')}）が新データの環境省公表行から消失しました"
-                )
-        if status == STATUS_NEGATIVE:
-            if (p_moe is not None and p_moe not in new_all_moe_nos) or (
-                p_moe is None and p_triple not in new_all_triples
-            ):
-                raise ValueError(
-                    f"既存の陰性・判定不能事例（{pc.get('municipality')} {pc.get('collection_date')} {pc.get('species')}）が新データから消失しました"
-                )
+    new_moe_neg_cases = [c for c in new_moe_cases if c.get("status") == STATUS_NEGATIVE]
+    new_moe_neg_nos = {
+        n for c in new_moe_neg_cases if (n := _parse_case_no_int(c.get("moe_case_no"))) is not None
+    }
+    new_moe_neg_pref_nos = {
+        n
+        for c in new_moe_neg_cases
+        if (n := _parse_case_no_int(c.get("moe_pref_case_no"))) is not None
+    }
+    new_moe_neg_triples = {_row_triple(c, "moe_raw") for c in new_moe_neg_cases}
 
-    # 2. Total MOE published rows must never decrease
-    if len(new_moe_cases) < len(prev_moe_cases):
-        raise ValueError(
-            f"環境省公表行数が前回より減少しました ({len(prev_moe_cases)}件 -> {len(new_moe_cases)}件)。既存データを保護して中断します"
+    # (a-1) Every previously published MOE official number (moe_case_no or moe_pref_case_no)
+    #       must still exist in current MOE rows by official number (never substituted by unnumbered rows).
+    for pc in prev_moe_cases:
+        p_moe = _parse_case_no_int(pc.get("moe_case_no"))
+        p_mpref = _parse_case_no_int(pc.get("moe_pref_case_no"))
+        if p_moe is None and p_mpref is None:
+            continue
+        found_moe = (p_moe is not None and p_moe in new_moe_nos) or (
+            p_mpref is not None and p_mpref in new_moe_pref_nos
         )
-
-    # 3. Every previous MOE-backed case must still match 1-to-1 to a current MOE-backed case
-    #    (preserves both -> pref regression detection)
-    used_moe_indices: set[int] = set()
-    used_all_indices: set[int] = set()
-    for pc in sorted(prev_moe_cases, key=_prev_match_priority):
-        matched_moe = _find_matching_new_case(pc, new_moe_cases, used_moe_indices)
-        if matched_moe is None:
-            matched_any = _find_matching_new_case(pc, new_cases, used_all_indices)
-            if matched_any is not None:
-                raise ValueError(
-                    f"既出事例（{pc.get('municipality')} {pc.get('collection_date')} {pc.get('species')}）で環境省公表データが欠損しました（{pc.get('source_presence')} -> {matched_any.get('source_presence')}）"
-                )
+        if not found_moe:
+            no_desc = f"国内{p_moe}例目" if p_moe is not None else f"県内{p_mpref}例目"
             raise ValueError(
-                f"既出の環境省公表事例（{pc.get('municipality')} {pc.get('collection_date')} {pc.get('species')}）が新データから消失しました"
+                f"既出の環境省公表番号（{no_desc} {pc.get('municipality')} {pc.get('species')}）が新データの環境省公表行から消失しました"
             )
 
-    # 4. Every previous non-negative Pref-backed case must still exist in Pref rows,
-    #    UNLESS it transitioned to STATUS_NEGATIVE on the MOE side (legitimate pref_removed).
-    used_pref_indices: set[int] = set()
-    used_neg_pref_indices: set[int] = set()
-    for pc in sorted(prev_pref_cases, key=_prev_match_priority):
-        if pc.get("status") == STATUS_NEGATIVE:
+    # (a-2) Every previously published Pref number (pref_no) must still exist in current Pref rows,
+    #       UNLESS explained by a negative/indeterminate row in current MOE rows.
+    for pc in prev_pref_cases:
+        p_pno_key = _pref_no_key(pc.get("pref_no"))
+        if p_pno_key is None:
             continue
-        matched_pref = _find_matching_new_case(pc, new_pref_cases, used_pref_indices)
-        if matched_pref is not None:
+        if p_pno_key in new_pref_nos:
             continue
-        matched_neg = _find_matching_new_case(pc, new_negative_cases, used_neg_pref_indices)
-        if matched_neg is not None:
-            continue
-        raise ValueError(
-            f"既出の県公表事例（No.{pc.get('pref_no') or '-'} {pc.get('municipality')} {pc.get('collection_date')} {pc.get('species')}）が陰性化していないのに県公表データから消失しました"
+
+        p_moe = _parse_case_no_int(pc.get("moe_case_no"))
+        p_mpref = _parse_case_no_int(pc.get("moe_pref_case_no"))
+        p_pno_int = p_pno_key if isinstance(p_pno_key, int) else None
+
+        explained_by_numbered_neg = (
+            (p_pno_int is not None and p_pno_int in new_moe_neg_pref_nos)
+            or (p_mpref is not None and p_mpref in new_moe_neg_pref_nos)
+            or (p_moe is not None and p_moe in new_moe_neg_nos)
         )
+        explained_by_unnumbered_neg = (
+            p_moe is None
+            and p_mpref is None
+            and _row_triple(pc, "pref_raw") in new_moe_neg_triples
+        )
+        if explained_by_numbered_neg or explained_by_unnumbered_neg:
+            continue
+
+        raise ValueError(
+            f"既出の県公表事例（No.{pc.get('pref_no')} {pc.get('municipality')} {pc.get('collection_date')} {pc.get('species')}）が陰性化していないのに県公表データから消失しました"
+        )
+
+    # (b-1) Unnumbered MOE rows: count per (municipality_code, collection_date, species),
+    #       crediting newly numbered MOE rows in the same triple as promotions.
+    prev_moe_nos = {
+        n for c in prev_moe_cases if (n := _parse_case_no_int(c.get("moe_case_no"))) is not None
+    }
+    prev_moe_pref_nos = {
+        n
+        for c in prev_moe_cases
+        if (n := _parse_case_no_int(c.get("moe_pref_case_no"))) is not None
+    }
+
+    prev_moe_unnum: dict[tuple[str, str, str], int] = {}
+    for pc in prev_moe_cases:
+        if (
+            _parse_case_no_int(pc.get("moe_case_no")) is None
+            and _parse_case_no_int(pc.get("moe_pref_case_no")) is None
+        ):
+            tk = _row_triple(pc, "moe_raw")
+            prev_moe_unnum[tk] = prev_moe_unnum.get(tk, 0) + 1
+
+    cur_moe_unnum: dict[tuple[str, str, str], int] = {}
+    moe_promoted: dict[tuple[str, str, str], int] = {}
+    for nc in new_moe_cases:
+        n_moe = _parse_case_no_int(nc.get("moe_case_no"))
+        n_mpref = _parse_case_no_int(nc.get("moe_pref_case_no"))
+        tk = _row_triple(nc, "moe_raw")
+        if n_moe is None and n_mpref is None:
+            cur_moe_unnum[tk] = cur_moe_unnum.get(tk, 0) + 1
+        else:
+            was_prev_numbered = (n_moe is not None and n_moe in prev_moe_nos) or (
+                n_mpref is not None and n_mpref in prev_moe_pref_nos
+            )
+            if not was_prev_numbered:
+                moe_promoted[tk] = moe_promoted.get(tk, 0) + 1
+
+    for tk, prev_cnt in prev_moe_unnum.items():
+        cur_cnt = cur_moe_unnum.get(tk, 0)
+        prom_cnt = moe_promoted.get(tk, 0)
+        if cur_cnt + prom_cnt < prev_cnt:
+            muni_name = IWATE_MUNICIPALITIES.get(tk[0], tk[0])
+            raise ValueError(
+                f"環境省公表の無番号行が欠損しました（{muni_name} {tk[1]} {tk[2]}: 前回{prev_cnt}件 -> 今回{cur_cnt}件・新規採番{prom_cnt}件）"
+            )
+
+    # (b-2) Unnumbered Pref rows (if any): count per (municipality_code, collection_date, species),
+    #       crediting newly numbered Pref rows in the same triple as promotions.
+    prev_pref_nos = {
+        k for c in prev_pref_cases if (k := _pref_no_key(c.get("pref_no"))) is not None
+    }
+    prev_pref_unnum: dict[tuple[str, str, str], int] = {}
+    for pc in prev_pref_cases:
+        if _pref_no_key(pc.get("pref_no")) is None:
+            tk = _row_triple(pc, "pref_raw")
+            prev_pref_unnum[tk] = prev_pref_unnum.get(tk, 0) + 1
+
+    if prev_pref_unnum:
+        cur_pref_unnum: dict[tuple[str, str, str], int] = {}
+        pref_promoted: dict[tuple[str, str, str], int] = {}
+        for nc in new_pref_cases:
+            k = _pref_no_key(nc.get("pref_no"))
+            tk = _row_triple(nc, "pref_raw")
+            if k is None:
+                cur_pref_unnum[tk] = cur_pref_unnum.get(tk, 0) + 1
+            elif k not in prev_pref_nos:
+                pref_promoted[tk] = pref_promoted.get(tk, 0) + 1
+
+        for tk, prev_cnt in prev_pref_unnum.items():
+            cur_cnt = cur_pref_unnum.get(tk, 0)
+            prom_cnt = pref_promoted.get(tk, 0)
+            if cur_cnt + prom_cnt < prev_cnt:
+                muni_name = IWATE_MUNICIPALITIES.get(tk[0], tk[0])
+                raise ValueError(
+                    f"県公表の無番号行が欠損しました（{muni_name} {tk[1]} {tk[2]}: 前回{prev_cnt}件 -> 今回{cur_cnt}件・新規採番{prom_cnt}件）"
+                )
 
 
 def compute_canonical_hash(meta: dict[str, Any], cases: list[dict[str, Any]]) -> str:
