@@ -335,6 +335,26 @@ function buildReview9AbAcFixture() {
     removal_confirmed_by_source: { pref: '', moe: '' },
     pref_last_seen_label: '令和8年12月15日更新',
     moe_last_seen_label: '12月11日現在',
+    zone_designated: '2026-12-10',
+    zone_designated_display: '12/10',
+    zone_lifted_display: '1/6予定',
+    pref_raw: {
+      ...(baseCase.pref_raw || {}),
+      pref_no: '3',
+      zone_designated: '',
+      zone_designated_raw: '',
+      zone_designated_display: '',
+      zone_lifted_raw: '',
+      zone_lifted_display: '',
+    },
+    moe_raw: {
+      ...(baseCase.moe_raw || {}),
+      zone_designated: '2026-12-10',
+      zone_designated_raw: '12/10',
+      zone_designated_display: '12/10',
+      zone_lifted_raw: '1/6予定',
+      zone_lifted_display: '1/6予定',
+    },
     source_urls: {
       pref: (baseCase.source_urls && baseCase.source_urls.pref) || 'https://www.pref.iwate.jp/kurashikankyou/shizen/yasei/1049896/1102666.html',
       moe_index: (baseCase.source_urls && baseCase.source_urls.moe_index) || 'https://www.env.go.jp/nature/dobutsu/bird_flu/',
@@ -690,17 +710,28 @@ const VIEWPORTS = [
     assert(ac1DetTxt.includes('H5亜型陽性'), `AC Chromium pref-missing detail missing H5亜型陽性: ${ac1DetTxt}`);
     assert(ac1DetTxt.includes('令和8年12月14日更新の県資料による'), `AC Chromium pref-missing detail missing pref as_of: ${ac1DetTxt}`);
 
-    // AC (MOE missing): Detail shows '12月11日現在の環境省PDFによる' and historical PDF link (old_0001.pdf, NOT new_0002.pdf)
+    // AC & AK (MOE missing): Detail & popup show '12月11日現在の環境省PDFによる', preserved zone_designated '12/10' (NOT '未設定・未公表'), and historical PDF link
     await r9Page.locator('#table tbody tr[data-key="moe:72"]').click();
     await r9Page.waitForTimeout(250);
+    const ac2PopTxt = await r9Page.locator('#map .leaflet-popup .leaflet-popup-content-wrapper').innerText();
     const ac2DetTxt = await r9Page.locator('#detail').innerText();
     assert(ac2DetTxt.includes('12月11日現在の環境省PDFによる'), `AC Chromium moe-missing detail missing moe as_of: ${ac2DetTxt}`);
+    for (const [area, txt] of [['popup', ac2PopTxt], ['detail', ac2DetTxt]]) {
+      assert(
+        txt.includes('指定: 12/10（12月11日現在の環境省PDFによる）'),
+        `AK Chromium moe-missing ${area} missing preserved zone_designated with as_of: ${txt}`
+      );
+      assert(
+        !txt.includes('未設定・未公表'),
+        `AK Chromium moe-missing ${area} should NOT show 未設定・未公表: ${txt}`
+      );
+    }
     const pdfHrefs = await r9Page.locator('#detail a[href$=".pdf"]').evaluateAll(els => els.map(a => a.getAttribute('href')));
     assert(pdfHrefs.includes('https://www.env.go.jp/content/old_0001.pdf'), `AC Chromium detail missing historical old_0001.pdf: ${JSON.stringify(pdfHrefs)}`);
     assert(!pdfHrefs.includes('https://www.env.go.jp/content/new_0002.pdf'), `AC Chromium detail leaked latest new_0002.pdf: ${JSON.stringify(pdfHrefs)}`);
 
-    assert.deepStrictEqual(r9Errors, [], `REVIEW9 AB/AC fixture errors: ${r9Errors.join('; ')}`);
-    console.log('[PASS] Chromium REVIEW9 AB/AC fixture: per-source removal_confirmed + warnings-box + preserved pref_raw/as_of/historical PDF link verified');
+    assert.deepStrictEqual(r9Errors, [], `REVIEW9 AB/AC + REVIEW10 AK fixture errors: ${r9Errors.join('; ')}`);
+    console.log('[PASS] Chromium REVIEW9 AB/AC + REVIEW10 AK fixture: per-source removal_confirmed + warnings-box + preserved pref_raw/as_of/historical PDF link + preserved zone_designated verified');
     await r9Ctx.close();
 
     console.log('=== ALL CHROMIUM VERIFICATION CHECKS PASSED ===');

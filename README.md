@@ -25,7 +25,7 @@
 | `iwate_state.json` | 監視状態ファイル（`data_hash`、`updated_at`、`checked_at` 等） |
 | `index.html` | 生成された公開用単一HTML（データ・GeoJSON・Leaflet内蔵） |
 | `.github/workflows/update-iwate-wildbird-map.yml` | GitHub Actions による毎時25分（JST）自動更新＋GitHub Pages（`deploy-pages`）公開ワークフロー |
-| `tools/verify-iwate.py` | バックエンド全46シナリオ自動試験（隔離 `%TEMP%` 実行） |
+| `tools/verify-iwate.py` | バックエンド全50シナリオ自動試験（隔離 `%TEMP%` 実行） |
 | `tools/verify-map.js` | Playwright Chromium 8画面＋複数件・差異・環境水・消失保持検証 |
 | `tools/verify-webkit.mjs` | Playwright WebKit 7画面実タップ＋複数件・環境水・消失保持検証 |
 
@@ -103,7 +103,7 @@
 ### 2. 自動試験の実行
 
 ```powershell
-# バックエンド全46シナリオ試験（隔離 %TEMP% 実行・本番ファイル非破壊）
+# バックエンド全50シナリオ試験（隔離 %TEMP% 実行・本番ファイル非破壊）
 .\.venv\Scripts\python.exe tools\verify-iwate.py
 
 # 実ブラウザ検証（Chromium 8画面 + 複数件・差異・環境水・消失保持フィクスチャ）
@@ -118,5 +118,5 @@ node tools\verify-webkit.mjs
 - 毎時25分（JST）および手動実行（`workflow_dispatch`）で `python iwate_monitor.py` を実行します。
 - 変化がない回でも最終確認日時（`meta.checked_at`）を更新し、`index.html`・`iwate_r8_wildbird_data.json`・`iwate_state.json` をコミット・GitHub Pages へデプロイします。
 - 岩手県ページまたは環境省ページ／PDFの取得失敗（HTTPエラー・接続失敗・タイムアウト）、更新日・表・ヘッダー9列の欠落や変化、PDF破損・空・見出し未検出・全国行数0、または岩手県行の必須セル（市町村・回収日・野鳥個体の種名等）欠落を検知した場合は**非0終了**し、既存データ3ファイル（`iwate_r8_wildbird_data.json`・`index.html`・`iwate_state.json`）を1バイトも書き換えず、後続のコミット・公開も自動停止します。
-- 既出の公表番号事例が資料から見当たらない場合は異常終了にせず前回値のまま保持して「要確認」を出力し、無番号行数の減少（新規採番昇格分を除く）も異常終了にせず「要確認」警告として出力して他事例の更新を継続します。
+- 既出の公表番号事例が資料から見当たらない場合は異常終了にせず前回値のまま保持して「要確認」を出力し、無番号行の減少（属性による相殺は行わず、番号付き事例へ移行した可能性がある場合は候補番号を併記）も異常終了にせず「要確認」警告として出力して他事例の更新を継続します。
 - 回をまたいだ事例の同一視は公表番号（国内例目・県内例目・県No.）のみで行い、番号のない行（未採番疑い・番号「－」陰性行）は毎回その回の一次資料から再構築します。

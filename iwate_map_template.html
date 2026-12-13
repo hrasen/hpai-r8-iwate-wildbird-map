@@ -1600,10 +1600,44 @@ function formatFinalDetail(d) {
 }
 
 function formatZoneDetail(d) {
-  const des = d.zone_designated_display || '未設定・未公表';
-  let lift = d.zone_lifted_display || '未公表（空欄）';
-  if (d.moe_raw && d.moe_raw.zone_lifted_display && d.pref_raw && !d.pref_raw.zone_lifted_display) {
-    lift = `${d.moe_raw.zone_lifted_display}（環境省公表、県公表は空欄）`;
+  const missingSources = (d.missing_from_source && Array.isArray(d.missing_sources)) ? d.missing_sources : [];
+  const moeMissing = missingSources.includes('moe');
+  const prefMissing = missingSources.includes('pref');
+  const prefDes = (d.pref_raw && d.pref_raw.zone_designated_display) ? d.pref_raw.zone_designated_display : '';
+  const moeDes = (d.moe_raw && d.moe_raw.zone_designated_display) ? d.moe_raw.zone_designated_display : '';
+  const desBase = d.zone_designated_display || moeDes || prefDes || '';
+  let des = desBase || '未設定・未公表';
+  if (desBase) {
+    if (moeMissing && !prefMissing && !prefDes && moeDes) {
+      des = `${desBase}${getSourceAsOfSuffix(d, 'moe')}`;
+    } else if (prefMissing && !moeMissing && !moeDes && prefDes) {
+      des = `${desBase}${getSourceAsOfSuffix(d, 'pref')}`;
+    } else if (moeMissing && prefMissing) {
+      if (moeDes) {
+        des = `${desBase}${getSourceAsOfSuffix(d, 'moe')}`;
+      } else if (prefDes) {
+        des = `${desBase}${getSourceAsOfSuffix(d, 'pref')}`;
+      }
+    }
+  }
+  const prefLift = (d.pref_raw && d.pref_raw.zone_lifted_display) ? d.pref_raw.zone_lifted_display : '';
+  const moeLift = (d.moe_raw && d.moe_raw.zone_lifted_display) ? d.moe_raw.zone_lifted_display : '';
+  const liftBase = d.zone_lifted_display || moeLift || prefLift || '';
+  let lift = liftBase || '未公表（空欄）';
+  if (liftBase) {
+    if (moeMissing && !prefMissing && !prefLift && moeLift) {
+      lift = `${liftBase}${getSourceAsOfSuffix(d, 'moe')}`;
+    } else if (prefMissing && !moeMissing && !moeLift && prefLift) {
+      lift = `${liftBase}${getSourceAsOfSuffix(d, 'pref')}`;
+    } else if (moeLift && d.pref_raw && !prefLift) {
+      lift = `${moeLift}（環境省公表、県公表は空欄）${getSourceAsOfSuffix(d, 'moe')}`;
+    } else if (moeMissing && prefMissing) {
+      if (moeLift) {
+        lift = `${liftBase}${getSourceAsOfSuffix(d, 'moe')}`;
+      } else if (prefLift) {
+        lift = `${liftBase}${getSourceAsOfSuffix(d, 'pref')}`;
+      }
+    }
   }
   return `指定: ${des} ／ 解除: ${lift}`;
 }

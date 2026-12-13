@@ -6,6 +6,7 @@ production files in the repository.
 
 from __future__ import annotations
 
+import copy
 import json
 import shutil
 import sys
@@ -61,7 +62,26 @@ def pref_row_html(
 
 
 def make_mock_pdf_from_rows(rows: list[list[str]]) -> MagicMock:
-    header1 = ["令和８（2026）年シーズンの野⿃の⿃インフルエンザ発⽣状況"] + [""] * 16
+    header0 = ["令和８（2026）年シーズンの野⿃の⿃インフルエンザ発⽣状況"] + [None] * 16
+    header1 = [
+        "",
+        "",
+        "場所",
+        None,
+        None,
+        "検体情報",
+        None,
+        None,
+        None,
+        "簡易検査",
+        None,
+        "遺伝⼦検査",
+        None,
+        None,
+        "",
+        "野⿃監視重点区域",
+        None,
+    ]
     header2 = [
         "野⿃国内\n○例⽬",
         "回収⽇\n採取⽇",
@@ -82,7 +102,8 @@ def make_mock_pdf_from_rows(rows: list[list[str]]) -> MagicMock:
         "解除⽇",
     ]
     page = MagicMock()
-    page.extract_tables.return_value = [[header1, header2] + rows]
+    page.extract_tables.return_value = [[header0, header1, header2] + rows]
+    page.extract_text.return_value = ""
     pdf_ctx = MagicMock()
     pdf_ctx.pages = [page]
     pdf_ctx.__enter__.return_value = pdf_ctx
@@ -383,6 +404,11 @@ def test_4_promotion_to_confirmed(tmp: Path) -> None:
     assert c["pref_no"] == "1"
     assert c["final_result"] == "H5N1亜型高病原性"
     assert c["is_rare_species"] is False
+    # AJ: Promotion from unnumbered MOE row to domestic #60 emits '【要確認】' with candidate number
+    assert any(
+        "【要確認】" in msg and "無番号行が1件減りました" in msg and "国内60例目" in msg
+        for msg in res["meta"]["warnings"]
+    ), f"(4) Expected AJ promotion warning, got {res['meta']['warnings']}"
     print("[PASS] (4) Pending -> confirmed promotion (domestic #60, no duplication)")
 
 
@@ -1058,7 +1084,10 @@ def test_12_manual_override_inherited_on_promotion(tmp: Path) -> None:
     assert c2["key"] == "moe:60"
     assert c2["manual"] is not None, "Manual override under pref:1 lost after promotion to moe:60!"
     assert c2["manual"]["note"] == "疑い時点で登録した手動確認注記。"
-    assert r2["meta"]["warnings"] == []
+    assert any(
+        "【要確認】" in msg and "無番号行が1件減りました" in msg and "国内60例目" in msg
+        for msg in r2["meta"]["warnings"]
+    ), f"(12) Expected AJ promotion warning, got {r2['meta']['warnings']}"
     assert manual_path.read_bytes() == orig_bytes
 
     # 12b: Attribute key 'case:03201:2026-12-09:オオハクチョウ' applies when exactly 1 case matches
@@ -1206,7 +1235,10 @@ def test_14_reordered_promotion_manual_override_isolation(tmp: Path) -> None:
     assert by_pno2["2"]["manual"] is None, f"Stage 2: Pref No.2 (moe:61) stole Pref No.1 manual override: {by_pno2['2']['manual']}"
     assert by_pno2["1"]["key"] == "pref:1"
     assert by_pno2["1"]["manual"] is not None and by_pno2["1"]["manual"]["note"] == "県No.1専用"
-    assert r2["meta"]["warnings"] == []
+    assert any(
+        "【要確認】" in msg and "無番号行が1件減りました" in msg and "国内61例目" in msg
+        for msg in r2["meta"]["warnings"]
+    ), f"(14) Stage 2 expected AJ warning for domestic #61, got {r2['meta']['warnings']}"
 
     # Stage 3: Pref No.1 is also promoted to domestic #62 / pref #1 (1 bird, confirmed)
     pref_p3 = w / "pref3.html"
@@ -1233,7 +1265,10 @@ def test_14_reordered_promotion_manual_override_isolation(tmp: Path) -> None:
     assert by_pno3["1"]["manual"] is not None and by_pno3["1"]["manual"]["note"] == "県No.1専用"
     assert by_pno3["2"]["key"] == "moe:61"
     assert by_pno3["2"]["manual"] is None
-    assert r3["meta"]["warnings"] == []
+    assert any(
+        "【要確認】" in msg and "無番号行が1件減りました" in msg and "国内62例目" in msg
+        for msg in r3["meta"]["warnings"]
+    ), f"(14) Stage 3 expected AJ warning for domestic #62, got {r3['meta']['warnings']}"
 
     # Stage 4: Subsequent unchanged run keeps manual override intact
     with patch("iwate_parse.pdfplumber.open", return_value=mock_pdf3):
@@ -1652,7 +1687,10 @@ def test_19_review4_g_held_merge_resolution(tmp: Path) -> None:
     assert len(r2["cases"]) == 2, f"G: Expected 2 merged cases, got {len(r2['cases'])}"
     assert [c["source_presence"] for c in r2["cases"]] == ["both", "both"]
     assert [c["key"] for c in r2["cases"]] == ["moe:60", "moe:61"]
-    assert r2["meta"]["warnings"] == []
+    assert any(
+        "【要確認】" in msg and "無番号行が2件減りました" in msg and "国内60例目" in msg and "国内61例目" in msg
+        for msg in r2["meta"]["warnings"]
+    ), f"(19) Expected AJ warning for 2 promoted unnumbered rows, got {r2['meta']['warnings']}"
 
     # Control (Principle 5): if 1 unnumbered MOE row vanishes from Stage 1 (2 -> 1 promoted, 0 unnumbered),
     # CLI exits 0, updates the promoted case, and emits '要確認' for unnumbered MOE row decrease
@@ -3141,7 +3179,11 @@ def test_43_review9_ad1_mid_pdf_header_change_fails(tmp: Path) -> None:
     pref_empty = w / "pref_empty.html"
     pref_empty.write_text(make_pref_html("令和8年12月14日", ""), encoding="utf-8")
 
-    header1 = ["令和８（2026）年シーズンの野⿃の⿃インフルエンザ発⽣状況"] + [""] * 16
+    header0 = ["令和８（2026）年シーズンの野⿃の⿃インフルエンザ発⽣状況"] + [None] * 16
+    header1 = [
+        "", "", "場所", None, None, "検体情報", None, None, None,
+        "簡易検査", None, "遺伝⼦検査", None, None, "", "野⿃監視重点区域", None,
+    ]
     header2_ok = [
         "野⿃国内\n○例⽬", "回収⽇\n採取⽇", "都道府県", "都道府県内\n○例⽬", "市町村",
         "検体の種類", "種名", "国内希少\n野⽣動植物種", "陽性個体数", "結果",
@@ -3165,9 +3207,11 @@ def test_43_review9_ad1_mid_pdf_header_change_fails(tmp: Path) -> None:
     header2_bad = list(header2_ok)
     header2_bad[8] = "陽性個体数（変更後）"
     p1 = MagicMock()
-    p1.extract_tables.return_value = [[header1, header2_ok, moe_other]]
+    p1.extract_tables.return_value = [[header0, header1, header2_ok, moe_other]]
+    p1.extract_text.return_value = ""
     p2 = MagicMock()
-    p2.extract_tables.return_value = [[header1, header2_bad, moe_iwate]]
+    p2.extract_tables.return_value = [[header0, header1, header2_bad, moe_iwate]]
+    p2.extract_text.return_value = ""
     pdf_2p = MagicMock()
     pdf_2p.pages = [p1, p2]
     pdf_2p.__enter__.return_value = pdf_2p
@@ -3246,11 +3290,15 @@ def test_45_review9_af_unnumbered_decrease_strict_offset(tmp: Path) -> None:
     assert rc2 == 0
     doc2 = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
     assert len(doc2["cases"]) == 1 and doc2["cases"][0]["status"] == common.STATUS_CONFIRMED
-    assert any("要確認" in msg and "無番号行が前回より減少" in msg for msg in doc2["meta"]["warnings"]), (
-        f"AF: Expected unnumbered decrease warning, got {doc2['meta']['warnings']}"
+    assert any(
+        "【要確認】" in msg and "無番号行が1件減りました" in msg and "国内60例目" in msg
+        for msg in doc2["meta"]["warnings"]
+    ), (
+        f"AF/AJ: Expected unnumbered decrease warning with domestic #60, got {doc2['meta']['warnings']}"
     )
 
-    # Control: Unnumbered pending 1-bird row promoted to confirmed 1-bird with same sample_type & zone_designated -> NO decrease warning
+    # Control (AJ new spec): Even compatible pending 1-bird -> confirmed 1-bird (#60) MUST emit AJ warning
+    # with candidate number (no attribute offsetting); subsequent unchanged run has 0 warnings.
     w_c = tmp / "t45_af_ctrl"
     w_c.mkdir()
     dummy_pdf_c = w_c / "dummy.pdf"
@@ -3272,8 +3320,16 @@ def test_45_review9_af_unnumbered_decrease_strict_offset(tmp: Path) -> None:
         assert iwate_monitor.main(["--work-dir", str(w_c), "--pref-html", str(pref_empty_c), "--moe-pdf", str(dummy_pdf_c)]) == 0
     doc_c = json.loads((w_c / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
     assert len(doc_c["cases"]) == 1 and doc_c["cases"][0]["status"] == common.STATUS_CONFIRMED
-    assert doc_c["meta"]["warnings"] == [], f"AF control: Unexpected warnings: {doc_c['meta']['warnings']}"
-    print("[PASS] (45) REVIEW9 AF: Negative 1-bird unnumbered decrease not masked by confirmed 2-bird promotion; compatible pending->confirmed control offsets cleanly")
+    assert any(
+        "【要確認】" in msg and "無番号行が1件減りました" in msg and "国内60例目" in msg
+        for msg in doc_c["meta"]["warnings"]
+    ), f"AJ control: Expected promotion warning with 国内60例目, got {doc_c['meta']['warnings']}"
+    # Subsequent unchanged run has 0 warnings
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_prom_conf_1])):
+        assert iwate_monitor.main(["--work-dir", str(w_c), "--pref-html", str(pref_empty_c), "--moe-pdf", str(dummy_pdf_c)]) == 0
+    doc_c2 = json.loads((w_c / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert doc_c2["meta"]["warnings"] == [], f"AJ control unchanged rerun: Unexpected warnings: {doc_c2['meta']['warnings']}"
+    print("[PASS] (45) REVIEW9 AF / REVIEW10 AJ: Unnumbered decrease always warns with candidate case no (no attribute offsetting)")
 
 
 def test_46_review9_ag_attribute_key_ignored_on_carried_over_only(tmp: Path) -> None:
@@ -3331,6 +3387,328 @@ def test_46_review9_ag_attribute_key_ignored_on_carried_over_only(tmp: Path) -> 
     print("[PASS] (46) REVIEW9 AG: Attribute key not applied to carried-over record and emitted 0-match '要確認' warning")
 
 
+def _extract_real_pdf_pages() -> list[tuple[list[list[list[str | None]]], str]]:
+    """Extract (tables, text) from all pages of PRIMARY_MOE_PDF."""
+    import pdfplumber as _pdfplumber
+
+    out: list[tuple[list[list[list[str | None]]], str]] = []
+    with _pdfplumber.open(PRIMARY_MOE_PDF) as pdf:
+        for pg in pdf.pages:
+            out.append((pg.extract_tables() or [], pg.extract_text() or ""))
+    return out
+
+
+def _make_mock_pdf_from_pages(pages_data: list[tuple[list[list[list[str | None]]], str]]) -> MagicMock:
+    mock_pages = []
+    for tbls, txt in pages_data:
+        pm = MagicMock()
+        pm.extract_tables.return_value = tbls
+        pm.extract_text.return_value = txt
+        mock_pages.append(pm)
+    pdf_ctx = MagicMock()
+    pdf_ctx.pages = mock_pages
+    pdf_ctx.__enter__.return_value = pdf_ctx
+    pdf_ctx.__exit__.return_value = False
+    return pdf_ctx
+
+
+def test_47_review10_ah_missing_and_partial_page_table_fails(tmp: Path) -> None:
+    """(47) REVIEW10 AH: Empty table on page 4 (with original text intact) OR partial row drop on page 4
+    must exit 1 and preserve existing 3 files byte-for-byte."""
+    w = tmp / "t47_ah"
+    w.mkdir()
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月11日", ""), encoding="utf-8")
+
+    moe_other = [
+        "1例⽬", "11/1", "北海道", "1例⽬", "札幌市", "死亡野⿃", "マガモ", "ー",
+        "1", "ー", "ー", "H5亜型", "H5亜型⾼病原性", "11/5", "H5N1亜型⾼病原性", "11/5", "12/10解除",
+    ]
+    # Run 1: Baseline with other-prefecture row only, pref empty
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)]) == 0
+    before = snapshot_bytes(w)
+
+    real_pages = _extract_real_pdf_pages()
+    assert len(real_pages) == 4, f"Expected 4 pages in PRIMARY_MOE_PDF, got {len(real_pages)}"
+
+    # AH-1: Page 4 extract_tables() returns [] while original page 4 text (containing 盛岡市) remains
+    pages_empty_p4 = [
+        (copy.deepcopy(tbls), txt) for tbls, txt in real_pages
+    ]
+    pages_empty_p4[3] = ([], pages_empty_p4[3][1])
+    with patch("iwate_parse.pdfplumber.open", return_value=_make_mock_pdf_from_pages(pages_empty_p4)):
+        rc1 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc1 == 1, f"AH-1: Expected exit 1 when page 4 extract_tables() is empty with text intact, got {rc1}"
+    assert snapshot_bytes(w) == before, "AH-1: Existing 3 output files were modified on page-4 empty-table failure"
+
+    # AH-2: Page 4 partial drop (table misses the 盛岡市 row while text still has all 8 rows)
+    pages_partial_p4 = [
+        (copy.deepcopy(tbls), txt) for tbls, txt in real_pages
+    ]
+    p4_tbl = pages_partial_p4[3][0][0]
+    p4_tbl_dropped = [r for r in p4_tbl if not any(c and "盛岡" in str(c) for c in r)]
+    assert len(p4_tbl_dropped) == len(p4_tbl) - 1, "Expected to drop 1 Morioka row from page 4 table"
+    pages_partial_p4[3] = ([p4_tbl_dropped], pages_partial_p4[3][1])
+    with patch("iwate_parse.pdfplumber.open", return_value=_make_mock_pdf_from_pages(pages_partial_p4)):
+        rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc2 == 1, f"AH-2: Expected exit 1 on partial table drop (text_rows > table_rows), got {rc2}"
+    assert snapshot_bytes(w) == before, "AH-2: Existing 3 output files were modified on partial-drop failure"
+
+    # Control: All 4 real pages intact -> exit 0, 1 Iwate case (盛岡市)
+    with patch("iwate_parse.pdfplumber.open", return_value=_make_mock_pdf_from_pages(real_pages)):
+        rc_ok = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc_ok == 0
+    doc_ok = json.loads((w / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc_ok["cases"]) == 1 and doc_ok["cases"][0]["municipality"] == "盛岡市"
+    assert doc_ok["meta"]["warnings"] == []
+    print("[PASS] (47) REVIEW10 AH: Page 4 empty-table and partial-drop both exited 1 byte-identically; intact 4-page PDF passed")
+
+
+def test_48_review10_ai_swapped_test_column_groups_fails(tmp: Path) -> None:
+    """(48) REVIEW10 AI: Swapping rapid-test (2 cols) and gene-test (3 cols) column groups on page 4
+    (or dropping upper group header) must exit 1 and preserve existing 3 files byte-for-byte."""
+    w = tmp / "t48_ai"
+    w.mkdir()
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    pref_empty = w / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月11日", ""), encoding="utf-8")
+
+    moe_other = [
+        "1例⽬", "11/1", "北海道", "1例⽬", "札幌市", "死亡野⿃", "マガモ", "ー",
+        "1", "ー", "ー", "H5亜型", "H5亜型⾼病原性", "11/5", "H5N1亜型⾼病原性", "11/5", "12/10解除",
+    ]
+    # Run 1: Baseline valid state
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other])):
+        assert iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)]) == 0
+    before = snapshot_bytes(w)
+
+    real_pages = _extract_real_pdf_pages()
+
+    # AI-1: On page 4 ONLY, swap cols [9:11] (簡易検査 2 cols) with cols [11:14] (遺伝子検査 3 cols)
+    # across upper header, lower header, and all data rows
+    pages_swapped = [(copy.deepcopy(tbls), txt) for tbls, txt in real_pages]
+    p4_tbl = pages_swapped[3][0][0]
+    swapped_tbl = []
+    for ri, row in enumerate(p4_tbl):
+        if ri == 0 or len(row) < 14:
+            swapped_tbl.append(list(row))
+        else:
+            # Move cols 11..13 before cols 9..10
+            swapped_tbl.append(row[:9] + row[11:14] + row[9:11] + row[14:])
+    pages_swapped[3] = ([swapped_tbl], pages_swapped[3][1])
+
+    with patch("iwate_parse.pdfplumber.open", return_value=_make_mock_pdf_from_pages(pages_swapped)):
+        rc1 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc1 == 1, f"AI-1: Expected exit 1 when page 4 swaps 簡易検査 and 遺伝子検査 column groups, got {rc1}"
+    assert snapshot_bytes(w) == before, "AI-1: Existing 3 output files were modified on column-group swap"
+
+    # AI-2: On page 4 ONLY, omit upper-tier group header row (row 1) -> must also exit 1
+    pages_no_upper = [(copy.deepcopy(tbls), txt) for tbls, txt in real_pages]
+    p4_tbl_no_upper = [pages_no_upper[3][0][0][0]] + pages_no_upper[3][0][0][2:]
+    pages_no_upper[3] = ([p4_tbl_no_upper], pages_no_upper[3][1])
+    with patch("iwate_parse.pdfplumber.open", return_value=_make_mock_pdf_from_pages(pages_no_upper)):
+        rc2 = iwate_monitor.main(["--work-dir", str(w), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf)])
+    assert rc2 == 1, f"AI-2: Expected exit 1 when page 4 omits upper-tier header row, got {rc2}"
+    assert snapshot_bytes(w) == before, "AI-2: Existing 3 output files were modified on missing upper header"
+    print("[PASS] (48) REVIEW10 AI: Page 4 swapped test column groups and missing upper header both exited 1 byte-identically")
+
+
+def test_49_review10_aj_unnumbered_decrease_no_attr_offset_moe_and_pref(tmp: Path) -> None:
+    """(49) REVIEW10 AJ: Unnumbered row decrease is NEVER offset by newly numbered rows (both MOE & Pref).
+    Exact 1-to-1 value comparison against current unnumbered rows; warns with candidate newly numbered case."""
+    # --- 49a: MOE side (exact REVIEW10.md AJ reproduction) ---
+    w_m = tmp / "t49_aj_moe"
+    w_m.mkdir()
+    dummy_pdf_m = w_m / "dummy.pdf"
+    dummy_pdf_m.write_bytes(b"%PDF-1.4")
+    pref_empty = w_m / "pref_empty.html"
+    pref_empty.write_text(make_pref_html("令和8年12月11日", ""), encoding="utf-8")
+
+    moe_unnum_1 = [
+        "疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定",
+    ]
+    moe_unnum_2 = [
+        "疑い\n事例", "12/9", "岩⼿県", "疑い\n事例", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "2", "簡易陽性", "12/10", "検査中", "検査中", "検査中", "検査中", "12/10", "1/6予定",
+    ]
+    moe_conf_60_2 = [
+        "60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "2", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定",
+    ]
+
+    # Run 1: 2 unnumbered MOE rows (1 bird & 2 birds)
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_unnum_1, moe_unnum_2])):
+        assert iwate_monitor.main(["--work-dir", str(w_m), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf_m)]) == 0
+
+    # Run 2: Drop 1-bird row, keep 2-bird unnumbered row, add newly numbered domestic #60 / pref #1 (confirmed 2 birds)
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_unnum_2, moe_conf_60_2])):
+        rc2 = iwate_monitor.main(["--work-dir", str(w_m), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf_m)])
+    assert rc2 == 0
+    doc_m2 = json.loads((w_m / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc_m2["cases"]) == 2
+    assert sorted(c["status"] for c in doc_m2["cases"]) == [common.STATUS_CONFIRMED, common.STATUS_PENDING]
+    assert any(
+        "【要確認】" in msg and "環境省資料の無番号行が1件減りました" in msg and "国内60例目" in msg
+        for msg in doc_m2["meta"]["warnings"]
+    ), f"AJ-MOE: Expected 1-row decrease warning with 国内60例目, got {doc_m2['meta']['warnings']}"
+
+    # Run 3: Unchanged rerun of Run 2 -> 0 warnings
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_unnum_2, moe_conf_60_2])):
+        assert iwate_monitor.main(["--work-dir", str(w_m), "--pref-html", str(pref_empty), "--moe-pdf", str(dummy_pdf_m)]) == 0
+    doc_m3 = json.loads((w_m / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert doc_m3["meta"]["warnings"] == [], f"AJ-MOE unchanged rerun: Unexpected warnings: {doc_m3['meta']['warnings']}"
+
+    # --- 49b: Prefecture side (symmetric) ---
+    w_p = tmp / "t49_aj_pref"
+    w_p.mkdir()
+    dummy_pdf_p = w_p / "dummy.pdf"
+    dummy_pdf_p.write_bytes(b"%PDF-1.4")
+    moe_other = [
+        "1例⽬", "11/1", "北海道", "1例⽬", "札幌市", "死亡野⿃", "マガモ", "ー",
+        "1", "ー", "ー", "H5亜型", "H5亜型⾼病原性", "11/5", "H5N1亜型⾼病原性", "11/5", "12/10解除",
+    ]
+    pref_r1 = w_p / "pref1.html"
+    pref_r1.write_text(
+        make_pref_html(
+            "令和8年12月11日",
+            pref_row_html("", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "", "", "12月10日", "")
+            + pref_row_html("", "12月9日", "盛岡市", "オオハクチョウ", "2", "陽性", "", "", "12月10日", ""),
+        ),
+        encoding="utf-8",
+    )
+    pref_r2 = w_p / "pref2.html"
+    pref_r2.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("", "12月9日", "盛岡市", "オオハクチョウ", "2", "陽性", "", "", "12月10日", "")
+            + pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "2", "陽性", "H5亜型陽性", "高病原性", "12月10日", "1月6日予定"),
+        ),
+        encoding="utf-8",
+    )
+
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other])):
+        assert iwate_monitor.main(["--work-dir", str(w_p), "--pref-html", str(pref_r1), "--moe-pdf", str(dummy_pdf_p)]) == 0
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other])):
+        rc_p2 = iwate_monitor.main(["--work-dir", str(w_p), "--pref-html", str(pref_r2), "--moe-pdf", str(dummy_pdf_p)])
+    assert rc_p2 == 0
+    doc_p2 = json.loads((w_p / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert len(doc_p2["cases"]) == 2
+    assert any(
+        "【要確認】" in msg and "岩手県資料の無番号行が1件減りました" in msg and "県No.1" in msg
+        for msg in doc_p2["meta"]["warnings"]
+    ), f"AJ-Pref: Expected 1-row decrease warning with 県No.1, got {doc_p2['meta']['warnings']}"
+
+    # Unchanged rerun of Pref Run 2 -> 0 warnings
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other])):
+        assert iwate_monitor.main(["--work-dir", str(w_p), "--pref-html", str(pref_r2), "--moe-pdf", str(dummy_pdf_p)]) == 0
+    doc_p3 = json.loads((w_p / iwate_monitor.DATA_JSON_NAME).read_text(encoding="utf-8"))
+    assert doc_p3["meta"]["warnings"] == [], f"AJ-Pref unchanged rerun: Unexpected warnings: {doc_p3['meta']['warnings']}"
+    print("[PASS] (49) REVIEW10 AJ: Unnumbered decrease warned on both MOE (国内60例目) and Pref (県No.1) without attribute offsetting")
+
+
+def test_50_review10_ak_preserve_zone_designated_on_missing_source(tmp: Path) -> None:
+    """(50) REVIEW10 AK: When MOE row vanishes (while Pref row remains with blank zone_designated),
+    previous MOE zone_designated (2026-12-10 / 12/10) is preserved in output JSON & HTML (and symmetrically for Pref missing)."""
+    # --- 50a: MOE missing (exact REVIEW10.md AK reproduction) ---
+    w = tmp / "t50_ak_moe"
+    w.mkdir()
+    dummy_pdf = w / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+
+    pref_blank_des = w / "pref_blank_des.html"
+    pref_blank_des.write_text(
+        make_pref_html(
+            "令和8年12月14日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "", ""),
+        ),
+        encoding="utf-8",
+    )
+    moe_other = [
+        "1例⽬", "11/1", "北海道", "1例⽬", "札幌市", "死亡野⿃", "マガモ", "ー",
+        "1", "ー", "ー", "H5亜型", "H5亜型⾼病原性", "11/5", "H5N1亜型⾼病原性", "11/5", "12/10解除",
+    ]
+    moe_60 = [
+        "60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "12/10", "1/6予定",
+    ]
+    old_pdf_url = "https://www.env.go.jp/content/000438579.pdf"
+    new_pdf_url = "https://www.env.go.jp/content/000499999.pdf"
+
+    # Run 1: Both sources present (Pref zone_designated blank, MOE zone_designated = 12/10)
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other, moe_60])):
+        res1 = iwate_monitor.run_monitor(
+            work_dir=w,
+            pref_html_path=pref_blank_des,
+            moe_pdf_path=dummy_pdf,
+            moe_pdf_url_override=old_pdf_url,
+            moe_as_of_override="12月11日現在",
+        )
+    assert len(res1["cases"]) == 1
+    assert res1["cases"][0]["zone_designated"] == "2026-12-10"
+    assert res1["cases"][0]["zone_designated_display"] == "12月10日"
+
+    # Run 2: Pref row stays (blank zone_designated), MOE row #60 vanishes
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other])):
+        res2 = iwate_monitor.run_monitor(
+            work_dir=w,
+            pref_html_path=pref_blank_des,
+            moe_pdf_path=dummy_pdf,
+            moe_pdf_url_override=new_pdf_url,
+            moe_as_of_override="12月15日現在",
+        )
+    assert len(res2["cases"]) == 1
+    c2 = res2["cases"][0]
+    assert c2["status"] == common.STATUS_CONFIRMED
+    assert c2["missing_from_source"] is True and c2["missing_sources"] == ["moe"]
+    assert c2["source_urls"]["moe_pdf"] == old_pdf_url
+    assert c2["moe_last_seen_label"] == "12月11日現在"
+    assert c2["zone_designated"] == "2026-12-10", f"AK: Expected preserved zone_designated 2026-12-10, got {c2['zone_designated']!r}"
+    assert c2["zone_designated_display"] == "12月10日", f"AK: Expected preserved zone_designated_display 12月10日, got {c2['zone_designated_display']!r}"
+    assert c2["zone_lifted_display"] == "1月6日予定"
+    assert any("要確認" in msg and "環境省資料に見当たりません" in msg for msg in res2["meta"]["warnings"])
+    html_out = (w / iwate_monitor.OUTPUT_HTML_NAME).read_text(encoding="utf-8")
+    assert '"zone_designated":"2026-12-10"' in html_out
+    assert '"zone_designated_display":"12月10日"' in html_out
+
+    # --- 50b: Symmetric Pref missing (MOE blank zone_designated, previous Pref had 12/10) ---
+    w_s = tmp / "t50_ak_pref"
+    w_s.mkdir()
+    dummy_pdf_s = w_s / "dummy.pdf"
+    dummy_pdf_s.write_bytes(b"%PDF-1.4")
+    pref_with_des = w_s / "pref_with_des.html"
+    pref_with_des.write_text(
+        make_pref_html(
+            "令和8年12月10日",
+            pref_row_html("1", "12月9日", "盛岡市", "オオハクチョウ", "1", "陽性", "H5亜型陽性", "高病原性", "12月10日", ""),
+        ),
+        encoding="utf-8",
+    )
+    pref_empty_s = w_s / "pref_empty.html"
+    pref_empty_s.write_text(make_pref_html("令和8年12月15日", ""), encoding="utf-8")
+    moe_60_blank_des = [
+        "60例⽬", "12/9", "岩⼿県", "1例⽬", "盛岡市", "衰弱野⿃", "オオハクチョウ", "ー",
+        "1", "簡易陽性", "12/10", "H5亜型", "H5亜型⾼病原性", "12/14", "H5N1亜型⾼病原性", "", "",
+    ]
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other, moe_60_blank_des])):
+        iwate_monitor.run_monitor(
+            work_dir=w_s, pref_html_path=pref_with_des, moe_pdf_path=dummy_pdf_s, moe_as_of_override="12月11日現在"
+        )
+    with patch("iwate_parse.pdfplumber.open", return_value=make_mock_pdf_from_rows([moe_other, moe_60_blank_des])):
+        res_s2 = iwate_monitor.run_monitor(
+            work_dir=w_s, pref_html_path=pref_empty_s, moe_pdf_path=dummy_pdf_s, moe_as_of_override="12月15日現在"
+        )
+    cs2 = res_s2["cases"][0]
+    assert cs2["missing_from_source"] is True and cs2["missing_sources"] == ["pref"]
+    assert cs2["zone_designated"] == "2026-12-10"
+    assert cs2["zone_designated_display"] == "12月10日"
+    print("[PASS] (50) REVIEW10 AK: Preserved zone_designated (2026-12-10 / 12月10日) on missing MOE and symmetrically on missing Pref")
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="iwate-verify-"))
     try:
@@ -3380,7 +3758,11 @@ def main() -> int:
         test_44_review9_ad2_blank_prefecture_cell_on_iwate_row_fails(tmp)
         test_45_review9_af_unnumbered_decrease_strict_offset(tmp)
         test_46_review9_ag_attribute_key_ignored_on_carried_over_only(tmp)
-        print("=== ALL 46 BACKEND VERIFICATION SCENARIOS PASSED ===")
+        test_47_review10_ah_missing_and_partial_page_table_fails(tmp)
+        test_48_review10_ai_swapped_test_column_groups_fails(tmp)
+        test_49_review10_aj_unnumbered_decrease_no_attr_offset_moe_and_pref(tmp)
+        test_50_review10_ak_preserve_zone_designated_on_missing_source(tmp)
+        print("=== ALL 50 BACKEND VERIFICATION SCENARIOS PASSED ===")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

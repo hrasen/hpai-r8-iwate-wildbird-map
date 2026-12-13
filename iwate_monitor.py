@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -778,6 +779,8 @@ def merge_sources(
         rapid_test_result = it["rapid_test_result"]
         rapid_test_date = it["rapid_test_date"]
         rapid_test_date_raw = it["rapid_test_date_raw"]
+        zone_designated = it["zone_designated"]
+        zone_designated_display = it["zone_designated_display"]
         zone_lifted_date = it["zone_lifted_date"]
         zone_lifted_status = it["zone_lifted_status"]
         zone_lifted_display = it["zone_lifted_display"]
@@ -808,7 +811,7 @@ def merge_sources(
             prev_mpref_no = _parse_case_no_int(prev_match.get("moe_pref_case_no"))
             prev_urls = prev_match.get("source_urls") or {}
 
-            # Principle 2(3)(a) & AC: Pref row disappeared while MOE numbered row remains
+            # Principle 2(3)(a), AC & AK: Pref row disappeared while MOE numbered row remains
             if p_row is None and prev_pref_no:
                 pref_no = str(prev_match["pref_no"])
                 missing_sources.append("pref")
@@ -817,8 +820,38 @@ def merge_sources(
                 pref_last_seen_label = str(prev_match.get("pref_last_seen_label") or "")
                 if prev_urls.get("pref"):
                     pref_url_out = str(prev_urls["pref"])
+                # AK (symmetric): Preserve previous zone_designated / zone_lifted if current MOE row has blank
+                if not zone_designated and not zone_designated_display:
+                    prev_p_raw = pref_raw_out if isinstance(pref_raw_out, dict) else {}
+                    restored_des = str(
+                        prev_p_raw.get("zone_designated") or prev_match.get("zone_designated") or ""
+                    )
+                    restored_des_disp = str(
+                        prev_p_raw.get("zone_designated_display")
+                        or (format_month_day(restored_des) if restored_des else "")
+                        or prev_match.get("zone_designated_display")
+                        or ""
+                    )
+                    if restored_des or restored_des_disp:
+                        zone_designated = restored_des
+                        zone_designated_display = restored_des_disp
+                if not zone_lifted_raw:
+                    prev_p_raw = pref_raw_out if isinstance(pref_raw_out, dict) else {}
+                    if prev_p_raw.get("zone_lifted_raw") or prev_match.get("zone_lifted_raw"):
+                        zone_lifted_date = str(
+                            prev_p_raw.get("zone_lifted_date") or prev_match.get("zone_lifted_date") or ""
+                        )
+                        zone_lifted_status = str(
+                            prev_p_raw.get("zone_lifted_status") or prev_match.get("zone_lifted_status") or ""
+                        )
+                        zone_lifted_display = str(
+                            prev_p_raw.get("zone_lifted_display") or prev_match.get("zone_lifted_display") or ""
+                        )
+                        zone_lifted_raw = str(
+                            prev_p_raw.get("zone_lifted_raw") or prev_match.get("zone_lifted_raw") or ""
+                        )
 
-            # Principle 2(3)(b) & AC: MOE numbered row or MOE official number(s) disappeared
+            # Principle 2(3)(b), AC & AK: MOE numbered row or MOE official number(s) disappeared
             if prev_moe_no is not None or prev_mpref_no is not None:
                 if m_row is None:
                     # Entire MOE row vanished while Pref row remains: preserve previous MOE values, numbers & PDF URL
@@ -854,11 +887,36 @@ def merge_sources(
                         gene_test_date_raw = str(prev_match["gene_test_date_raw"])
                     if prev_match.get("final_result"):
                         final_result = str(prev_match["final_result"])
-                    if not zone_lifted_raw and prev_match.get("zone_lifted_raw"):
-                        zone_lifted_date = str(prev_match.get("zone_lifted_date") or "")
-                        zone_lifted_status = str(prev_match.get("zone_lifted_status") or "")
-                        zone_lifted_display = str(prev_match.get("zone_lifted_display") or "")
-                        zone_lifted_raw = str(prev_match.get("zone_lifted_raw") or "")
+                    # AK: Preserve previous MOE zone_designated when Pref row has blank designation date
+                    if not zone_designated and not zone_designated_display:
+                        prev_m_raw = moe_raw_out if isinstance(moe_raw_out, dict) else {}
+                        restored_des = str(
+                            prev_m_raw.get("zone_designated") or prev_match.get("zone_designated") or ""
+                        )
+                        restored_des_disp = str(
+                            prev_m_raw.get("zone_designated_display")
+                            or (format_month_day(restored_des) if restored_des else "")
+                            or prev_match.get("zone_designated_display")
+                            or ""
+                        )
+                        if restored_des or restored_des_disp:
+                            zone_designated = restored_des
+                            zone_designated_display = restored_des_disp
+                    if not zone_lifted_raw:
+                        prev_m_raw = moe_raw_out if isinstance(moe_raw_out, dict) else {}
+                        if prev_m_raw.get("zone_lifted_raw") or prev_match.get("zone_lifted_raw"):
+                            zone_lifted_date = str(
+                                prev_m_raw.get("zone_lifted_date") or prev_match.get("zone_lifted_date") or ""
+                            )
+                            zone_lifted_status = str(
+                                prev_m_raw.get("zone_lifted_status") or prev_match.get("zone_lifted_status") or ""
+                            )
+                            zone_lifted_display = str(
+                                prev_m_raw.get("zone_lifted_display") or prev_match.get("zone_lifted_display") or ""
+                            )
+                            zone_lifted_raw = str(
+                                prev_m_raw.get("zone_lifted_raw") or prev_match.get("zone_lifted_raw") or ""
+                            )
                 else:
                     # MOE row is present, check if domestic or pref number vanished
                     # Exception (Scenario O): same moe_pref_case_no switched to another valid duplicate domestic no
@@ -934,8 +992,8 @@ def merge_sources(
                 "gene_test_date": gene_test_date,
                 "gene_test_date_raw": gene_test_date_raw,
                 "final_result": final_result,
-                "zone_designated": it["zone_designated"],
-                "zone_designated_display": it["zone_designated_display"],
+                "zone_designated": zone_designated,
+                "zone_designated_display": zone_designated_display,
                 "zone_lifted_date": zone_lifted_date,
                 "zone_lifted_status": zone_lifted_status,
                 "zone_lifted_display": zone_lifted_display,
@@ -1334,51 +1392,22 @@ def check_unnumbered_row_decreases(
             normalize_compact(src.get("species")),
         )
 
-    def _extract_unnum_attrs(row: dict[str, Any], status: str) -> dict[str, Any]:
-        return {
-            "positive_count": row.get("positive_count"),
-            "sample_type": normalize_compact(row.get("sample_type")),
-            "zone_designated": str(row.get("zone_designated") or ""),
-            "status": status,
-        }
+    def _moe_unnum_signature(row: dict[str, Any], status: str) -> tuple[Any, ...]:
+        return (
+            row.get("positive_count"),
+            normalize_compact(row.get("positive_count_raw")),
+            normalize_compact(row.get("sample_type")),
+            str(row.get("zone_designated") or ""),
+            status,
+        )
 
-    def _compatible_unnumbered_promotion(prev_a: dict[str, Any], cur_a: dict[str, Any]) -> bool:
-        """AF: Strict 1-to-1 compatibility for offsetting a vanished unnumbered row with a newly numbered row."""
-        # 1. positive_count must not conflict
-        p_cnt, c_cnt = prev_a["positive_count"], cur_a["positive_count"]
-        if p_cnt is not None and c_cnt is not None and p_cnt != c_cnt:
-            return False
-        # 2. sample_type must not conflict
-        p_st, c_st = prev_a["sample_type"], cur_a["sample_type"]
-        if p_st and c_st and p_st != c_st:
-            return False
-        # 3. zone_designated must not conflict
-        p_zd, c_zd = prev_a["zone_designated"], cur_a["zone_designated"]
-        if p_zd and c_zd and p_zd != c_zd:
-            return False
-        # 4. status must not contradict: negative cannot be promoted to confirmed or pending
-        if prev_a["status"] == STATUS_NEGATIVE and cur_a["status"] in (STATUS_CONFIRMED, STATUS_PENDING):
-            return False
-        return True
-
-    def _max_bipartite_match(adj: list[list[int]], right_count: int) -> int:
-        match_r = [-1] * right_count
-
-        def _dfs(u: int, seen: list[bool]) -> bool:
-            for v in adj[u]:
-                if seen[v]:
-                    continue
-                seen[v] = True
-                if match_r[v] == -1 or _dfs(match_r[v], seen):
-                    match_r[v] = u
-                    return True
-            return False
-
-        matched = 0
-        for u in range(len(adj)):
-            if _dfs(u, [False] * right_count):
-                matched += 1
-        return matched
+    def _pref_unnum_signature(row: dict[str, Any], status: str) -> tuple[Any, ...]:
+        return (
+            row.get("positive_count"),
+            normalize_compact(row.get("positive_count_raw")),
+            str(row.get("zone_designated") or ""),
+            status,
+        )
 
     prev_moe_nos = {
         n for c in prev_cases if (n := _parse_case_no_int(c.get("moe_case_no"))) is not None
@@ -1387,7 +1416,7 @@ def check_unnumbered_row_decreases(
         n for c in prev_cases if (n := _parse_case_no_int(c.get("moe_pref_case_no"))) is not None
     }
 
-    prev_moe_unnum: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    prev_moe_unnum: dict[tuple[str, str, str], Counter[tuple[Any, ...]]] = {}
     for pc in prev_cases:
         if (
             _has_live_moe_row(pc)
@@ -1397,11 +1426,11 @@ def check_unnumbered_row_decreases(
             tk = _row_triple(pc, "moe_raw")
             m_raw = pc.get("moe_raw") if isinstance(pc.get("moe_raw"), dict) else pc
             p_status = classify_status(m_raw, None) if isinstance(pc.get("moe_raw"), dict) else str(pc.get("status") or "")
-            prev_moe_unnum.setdefault(tk, []).append(_extract_unnum_attrs(m_raw, p_status))
+            prev_moe_unnum.setdefault(tk, Counter())[_moe_unnum_signature(m_raw, p_status)] += 1
 
     if prev_moe_unnum:
-        cur_moe_unnum: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-        moe_promoted: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        cur_moe_unnum: dict[tuple[str, str, str], Counter[tuple[Any, ...]]] = {}
+        moe_new_numbered_labels: dict[tuple[str, str, str], list[str]] = {}
         for m_row in moe_data.get("iwate_rows", []):
             n_moe = _parse_case_no_int(m_row.get("moe_case_no"))
             n_mpref = _parse_case_no_int(m_row.get("moe_pref_case_no"))
@@ -1410,49 +1439,52 @@ def check_unnumbered_row_decreases(
                 str(m_row.get("collection_date") or ""),
                 normalize_compact(m_row.get("species")),
             )
-            c_attrs = _extract_unnum_attrs(m_row, classify_status(m_row, None))
             if n_moe is None and n_mpref is None:
-                cur_moe_unnum.setdefault(tk, []).append(c_attrs)
+                c_status = classify_status(m_row, None)
+                cur_moe_unnum.setdefault(tk, Counter())[_moe_unnum_signature(m_row, c_status)] += 1
             else:
                 is_newly_numbered = (n_moe is not None and n_moe not in prev_moe_nos) or (
                     n_mpref is not None and n_mpref not in prev_moe_pref_nos
                 )
                 if is_newly_numbered:
-                    moe_promoted.setdefault(tk, []).append(c_attrs)
+                    lbl = f"国内{n_moe}例目" if n_moe is not None else f"県内{n_mpref}例目"
+                    labels = moe_new_numbered_labels.setdefault(tk, [])
+                    if lbl not in labels:
+                        labels.append(lbl)
 
-        for tk, prev_list in sorted(prev_moe_unnum.items()):
-            cur_list = cur_moe_unnum.get(tk, [])
-            prom_list = moe_promoted.get(tk, [])
-            n_cur = len(cur_list)
-            adj: list[list[int]] = []
-            for pa in prev_list:
-                edges = list(range(n_cur))
-                for pi, ca in enumerate(prom_list):
-                    if _compatible_unnumbered_promotion(pa, ca):
-                        edges.append(n_cur + pi)
-                adj.append(edges)
-            matched = _max_bipartite_match(adj, n_cur + len(prom_list))
-            if matched < len(prev_list):
+        for tk, prev_counter in sorted(prev_moe_unnum.items()):
+            cur_counter = cur_moe_unnum.get(tk, Counter())
+            # AJ: Strict 1-to-1 exact-value comparison against current unnumbered rows ONLY (no attribute offsetting)
+            missing_count = sum((prev_counter - cur_counter).values())
+            if missing_count > 0:
                 muni_name = IWATE_MUNICIPALITIES.get(tk[0], tk[0])
-                _record_warning(
-                    warnings,
-                    f"要確認: 環境省公表の無番号行が前回より減少しました（{muni_name} {tk[1]} {tk[2]}: 前回{len(prev_list)}件 -> 今回{n_cur}件・新規採番一致{max(0, matched - n_cur)}件）",
-                )
+                cand_labels = moe_new_numbered_labels.get(tk, [])
+                if cand_labels:
+                    cand_str = "・".join(cand_labels)
+                    _record_warning(
+                        warnings,
+                        f"【要確認】環境省資料の無番号行が{missing_count}件減りました（{muni_name} / {tk[1]} / {tk[2]}）。番号付きの事例（{cand_str}）に移った可能性があります。",
+                    )
+                else:
+                    _record_warning(
+                        warnings,
+                        f"【要確認】環境省資料の無番号行が{missing_count}件減りました（{muni_name} / {tk[1]} / {tk[2]}）。資料から削除されたか確認してください。",
+                    )
 
     prev_pref_nos = {
         k for c in prev_cases if (k := _pref_no_key(c.get("pref_no"))) is not None
     }
-    prev_pref_unnum: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    prev_pref_unnum: dict[tuple[str, str, str], Counter[tuple[Any, ...]]] = {}
     for pc in prev_cases:
         if _has_live_pref_row(pc) and _pref_no_key(pc.get("pref_no")) is None:
             tk = _row_triple(pc, "pref_raw")
             p_raw = pc.get("pref_raw") if isinstance(pc.get("pref_raw"), dict) else pc
             p_status = classify_status(None, p_raw) if isinstance(pc.get("pref_raw"), dict) else str(pc.get("status") or "")
-            prev_pref_unnum.setdefault(tk, []).append(_extract_unnum_attrs(p_raw, p_status))
+            prev_pref_unnum.setdefault(tk, Counter())[_pref_unnum_signature(p_raw, p_status)] += 1
 
     if prev_pref_unnum:
-        cur_pref_unnum: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-        pref_promoted: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        cur_pref_unnum: dict[tuple[str, str, str], Counter[tuple[Any, ...]]] = {}
+        pref_new_numbered_labels: dict[tuple[str, str, str], list[str]] = {}
         for p_row in pref_data.get("rows", []):
             k = _pref_no_key(p_row.get("pref_no"))
             tk = (
@@ -1460,30 +1492,33 @@ def check_unnumbered_row_decreases(
                 str(p_row.get("collection_date") or ""),
                 normalize_compact(p_row.get("species")),
             )
-            c_attrs = _extract_unnum_attrs(p_row, classify_status(None, p_row))
             if k is None:
-                cur_pref_unnum.setdefault(tk, []).append(c_attrs)
+                c_status = classify_status(None, p_row)
+                cur_pref_unnum.setdefault(tk, Counter())[_pref_unnum_signature(p_row, c_status)] += 1
             elif k not in prev_pref_nos:
-                pref_promoted.setdefault(tk, []).append(c_attrs)
+                lbl = f"県No.{normalize_compact(p_row.get('pref_no'))}"
+                labels = pref_new_numbered_labels.setdefault(tk, [])
+                if lbl not in labels:
+                    labels.append(lbl)
 
-        for tk, prev_list in sorted(prev_pref_unnum.items()):
-            cur_list = cur_pref_unnum.get(tk, [])
-            prom_list = pref_promoted.get(tk, [])
-            n_cur = len(cur_list)
-            adj = []
-            for pa in prev_list:
-                edges = list(range(n_cur))
-                for pi, ca in enumerate(prom_list):
-                    if _compatible_unnumbered_promotion(pa, ca):
-                        edges.append(n_cur + pi)
-                adj.append(edges)
-            matched = _max_bipartite_match(adj, n_cur + len(prom_list))
-            if matched < len(prev_list):
+        for tk, prev_counter in sorted(prev_pref_unnum.items()):
+            cur_counter = cur_pref_unnum.get(tk, Counter())
+            # AJ: Strict 1-to-1 exact-value comparison against current unnumbered rows ONLY (no attribute offsetting)
+            missing_count = sum((prev_counter - cur_counter).values())
+            if missing_count > 0:
                 muni_name = IWATE_MUNICIPALITIES.get(tk[0], tk[0])
-                _record_warning(
-                    warnings,
-                    f"要確認: 県公表の無番号行が前回より減少しました（{muni_name} {tk[1]} {tk[2]}: 前回{len(prev_list)}件 -> 今回{n_cur}件・新規採番一致{max(0, matched - n_cur)}件）",
-                )
+                cand_labels = pref_new_numbered_labels.get(tk, [])
+                if cand_labels:
+                    cand_str = "・".join(cand_labels)
+                    _record_warning(
+                        warnings,
+                        f"【要確認】岩手県資料の無番号行が{missing_count}件減りました（{muni_name} / {tk[1]} / {tk[2]}）。番号付きの事例（{cand_str}）に移った可能性があります。",
+                    )
+                else:
+                    _record_warning(
+                        warnings,
+                        f"【要確認】岩手県資料の無番号行が{missing_count}件減りました（{muni_name} / {tk[1]} / {tk[2]}）。資料から削除されたか確認してください。",
+                    )
 
 
 def compute_canonical_hash(meta: dict[str, Any], cases: list[dict[str, Any]]) -> str:

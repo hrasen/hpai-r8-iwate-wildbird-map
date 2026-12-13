@@ -253,6 +253,26 @@ function buildReview9AbAcFixture() {
     removal_confirmed_by_source: { pref: '', moe: '' },
     pref_last_seen_label: '令和8年12月15日更新',
     moe_last_seen_label: '12月11日現在',
+    zone_designated: '2026-12-10',
+    zone_designated_display: '12/10',
+    zone_lifted_display: '1/6予定',
+    pref_raw: {
+      ...(baseCase.pref_raw || {}),
+      pref_no: '3',
+      zone_designated: '',
+      zone_designated_raw: '',
+      zone_designated_display: '',
+      zone_lifted_raw: '',
+      zone_lifted_display: '',
+    },
+    moe_raw: {
+      ...(baseCase.moe_raw || {}),
+      zone_designated: '2026-12-10',
+      zone_designated_raw: '12/10',
+      zone_designated_display: '12/10',
+      zone_lifted_raw: '1/6予定',
+      zone_lifted_display: '1/6予定',
+    },
     source_urls: {
       pref: (baseCase.source_urls && baseCase.source_urls.pref) || 'https://www.pref.iwate.jp/kurashikankyou/shizen/yasei/1049896/1102666.html',
       moe_index: (baseCase.source_urls && baseCase.source_urls.moe_index) || 'https://www.env.go.jp/nature/dobutsu/bird_flu/',
@@ -591,18 +611,27 @@ try {
 
     await page.locator('#table tbody tr[data-key="moe:72"]').click();
     await page.waitForTimeout(300);
+    const ac2PopTxt = await page.locator('#map .leaflet-popup .leaflet-popup-content-wrapper').innerText().catch(() => '');
     const ac2DetTxt = await page.locator('#detail').innerText().catch(() => '');
     if (!ac2DetTxt.includes('12月11日現在の環境省PDFによる')) problems.push(`AC(環境省欠落)詳細に環境省PDF時点なし`);
+    for (const [area, txt] of [['ポップアップ', ac2PopTxt], ['詳細欄', ac2DetTxt]]) {
+      if (!txt.includes('指定: 12/10（12月11日現在の環境省PDFによる）')) {
+        problems.push(`AK(環境省欠落)${area}に前回指定日(12/10・時点付き)なし: ${txt}`);
+      }
+      if (txt.includes('未設定・未公表')) {
+        problems.push(`AK(環境省欠落)${area}に「未設定・未公表」が残存`);
+      }
+    }
     const pdfHrefs = await page.locator('#detail a[href$=".pdf"]').evaluateAll(els => els.map(a => a.getAttribute('href')));
     if (!pdfHrefs.includes('https://www.env.go.jp/content/old_0001.pdf')) problems.push(`AC(環境省欠落)詳細に旧PDFリンクなし: ${JSON.stringify(pdfHrefs)}`);
     if (pdfHrefs.includes('https://www.env.go.jp/content/new_0002.pdf')) problems.push(`AC(環境省欠落)詳細に最新PDFリンク混入: ${JSON.stringify(pdfHrefs)}`);
 
     if (problems.length) {
       fail++;
-      console.error(`FAIL [WebKit REVIEW9 AB/AC]: ${problems.join(' / ')}`);
+      console.error(`FAIL [WebKit REVIEW9 AB/AC + REVIEW10 AK]: ${problems.join(' / ')}`);
     } else {
       pass++;
-      console.log('[PASS] WebKit REVIEW9 AB/AC: per-source removal_confirmed + warnings-box + preserved pref_raw/as_of/historical PDF link verified');
+      console.log('[PASS] WebKit REVIEW9 AB/AC + REVIEW10 AK: per-source removal_confirmed + warnings-box + preserved pref_raw/as_of/historical PDF link + preserved zone_designated verified');
     }
     await ctx.close();
   }

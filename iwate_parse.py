@@ -304,6 +304,111 @@ MOE_EXACT_HEADER_MAP: dict[str, set[str]] = {
 }
 MOE_RESULT_DATE_HEADERS = {"結果判明日", "判明日"}
 
+# Expected upper-tier (group) header for each of the 17 MOE columns (AI: 2-tier matching)
+MOE_UPPER_GROUP_MAP: dict[str, set[str]] = {
+    "case_no": {""},
+    "collection_date": {""},
+    "prefecture": {"場所"},
+    "pref_case_no": {"場所"},
+    "municipality": {"場所"},
+    "sample_type": {"検体情報"},
+    "species": {"検体情報"},
+    "rare_species": {"検体情報"},
+    "positive_count": {"検体情報"},
+    "rapid_result": {"簡易検査"},
+    "rapid_date": {"簡易検査"},
+    "ha_subtype": {"遺伝子検査"},
+    "gene_pathogenicity": {"遺伝子検査"},
+    "gene_date": {"遺伝子検査"},
+    "final_result": {""},
+    "zone_designated": {"野鳥監視重点区域", "監視重点区域"},
+    "zone_lifted": {"野鳥監視重点区域", "監視重点区域"},
+}
+MOE_UPPER_GROUP_KEYWORDS = {
+    "場所",
+    "検体情報",
+    "簡易検査",
+    "遺伝子検査",
+    "野鳥監視重点区域",
+    "監視重点区域",
+}
+
+JAPAN_PREFECTURES = (
+    "北海道", "青森県", "岩手県", "宮城県", "秋田県", "山形県", "福島県",
+    "茨城県", "栃木県", "群馬県", "埼玉県", "千葉県", "東京都", "神奈川県",
+    "新潟県", "富山県", "石川県", "福井県", "山梨県", "長野県", "岐阜県",
+    "静岡県", "愛知県", "三重県", "滋賀県", "京都府", "大阪府", "兵庫県",
+    "奈良県", "和歌山県", "鳥取県", "島根県", "岡山県", "広島県", "山口県",
+    "徳島県", "香川県", "愛媛県", "高知県", "福岡県", "佐賀県", "長崎県",
+    "熊本県", "大分県", "宮崎県", "鹿児島県", "沖縄県",
+)
+_PREF_NAME_RE = re.compile(r"(?:" + "|".join(JAPAN_PREFECTURES) + r")")
+_IWATE_MUNI_NAME_RE = re.compile(
+    r"(?:" + "|".join(sorted(MUNICIPALITY_NAME_TO_CODE.keys(), key=len, reverse=True)) + r")"
+)
+_TEXT_DATE_RE = re.compile(r"(?:\b\d{1,2}/\d{1,2}\b|\d{1,2}月\d{1,2}日)")
+_TEXT_CASE_NO_RE = re.compile(r"\d+例目")
+_TEXT_HEADER_KEYWORDS = (
+    "野鳥国内", "検体の種類", "結果判明日", "野鳥監視重点区域", "簡易検査", "遺伝子検査",
+)
+_TEXT_BODY_KEYWORDS = (
+    "死亡野鳥", "衰弱野鳥", "野鳥糞便", "環境試料", "簡易陽性", "簡易陰性", "検査中", "高病原性", "疑い",
+)
+
+
+def _count_moe_text_data_rows(page_text: str) -> int:
+    """Count lines in page extract_text() that look like MOE national data rows (date + prefecture or Iwate municipality)."""
+    if not page_text:
+        return 0
+    count = 0
+    for line in page_text.splitlines():
+        norm = normalize_text(line)
+        if not norm:
+            continue
+        if _TEXT_DATE_RE.search(norm) and (
+            _PREF_NAME_RE.search(norm) or _IWATE_MUNI_NAME_RE.search(norm)
+        ):
+            count += 1
+    return count
+
+
+def _page_text_looks_like_moe_table(page_text: str) -> bool:
+    """Return True if page extract_text() contains data-row-like content even when extract_tables() yields 0 rows."""
+    if not page_text:
+        return False
+    norm = normalize_text(page_text)
+    if not norm:
+        return False
+    if _PREF_NAME_RE.search(norm) or _IWATE_MUNI_NAME_RE.search(norm):
+        return True
+    if _TEXT_CASE_NO_RE.search(norm) and _TEXT_DATE_RE.search(norm):
+        return True
+    has_header_kw = any(kw in norm for kw in _TEXT_HEADER_KEYWORDS)
+    has_body_kw = any(kw in norm for kw in _TEXT_BODY_KEYWORDS)
+    return has_header_kw and has_body_kw
+
+
+def _expand_moe_upper_header(upper_row: list[str | None]) -> list[str]:
+    """Horizontally expand merged upper-tier MOE header cells (None continues previous group; '' resets)."""
+    expanded: list[str] = []
+    current_group = ""
+    for cell in upper_row:
+        if cell is None:
+            expanded.append(current_group)
+        else:
+            c = normalize_compact(cell)
+            current_group = c
+            expanded.append(current_group)
+    return expanded
+
+
+def _is_moe_upper_header_row(row: list[str | None]) -> bool:
+    """Return True if a row looks like the 1st-tier (group) MOE header row."""
+    if not row:
+        return False
+    hits = sum(1 for c in row if c is not None and normalize_compact(c) in MOE_UPPER_GROUP_KEYWORDS)
+    return hits >= 2
+
 
 def _is_moe_header_like_cell(cell_compact: str) -> bool:
     if not cell_compact:
@@ -341,62 +446,83 @@ def _is_moe_header_like_row(cells: list[str]) -> bool:
     return hits >= 4
 
 
-def _parse_moe_header_row(row: list[str | None]) -> dict[str, int] | None:
-    """Strictly validate a 17-column MOE header row against known exact column headers."""
-    if not row or len(row) < 15:
+def _parse_moe_header_pair(
+    upper_row: list[str | None] | None,
+    lower_row: list[str | None],
+) -> tuple[dict[str, int], tuple[tuple[str, str], ...]] | None:
+    """Strictly validate a 2-tier (upper group + lower column) 17-column MOE header pair (AD-1 & AI)."""
+    if not upper_row or not lower_row or len(lower_row) < 15 or len(upper_row) != len(lower_row):
         return None
-    cells = [normalize_compact(c) for c in row]
-    col_map: dict[str, int] = {}
-    result_date_indices: list[int] = []
+    expanded_upper = _expand_moe_upper_header(upper_row)
+    if "簡易検査" not in expanded_upper or "遺伝子検査" not in expanded_upper:
+        return None
 
-    for idx, c in enumerate(cells):
-        if not c:
-            continue
-        if c in MOE_RESULT_DATE_HEADERS:
-            result_date_indices.append(idx)
+    col_map: dict[str, int] = {}
+    lower_cells = [normalize_compact(c) for c in lower_row]
+
+    for idx, (u, l) in enumerate(zip(expanded_upper, lower_cells)):
+        if not l:
             continue
         matched_key: str | None = None
-        for key, allowed in MOE_EXACT_HEADER_MAP.items():
-            if c in allowed:
-                matched_key = key
-                break
+        if l in MOE_RESULT_DATE_HEADERS:
+            if u in MOE_UPPER_GROUP_MAP["rapid_date"]:
+                matched_key = "rapid_date"
+            elif u in MOE_UPPER_GROUP_MAP["gene_date"]:
+                matched_key = "gene_date"
+            else:
+                return None
+        else:
+            for key, allowed in MOE_EXACT_HEADER_MAP.items():
+                if l in allowed:
+                    if u not in MOE_UPPER_GROUP_MAP[key]:
+                        return None
+                    matched_key = key
+                    break
         if matched_key is None or matched_key in col_map:
             return None
         col_map[matched_key] = idx
 
-    if len(result_date_indices) != 2:
-        return None
-    col_map["rapid_date"] = result_date_indices[0]
-    col_map["gene_date"] = result_date_indices[1]
-
     if not all(k in col_map for k in MOE_REQUIRED_COLUMNS):
         return None
-    return col_map
+
+    header_sig = tuple((expanded_upper[i], lower_cells[i]) for i in range(len(lower_cells)))
+    return col_map, header_sig
 
 
 def _detect_moe_column_map(
     table: list[list[str | None]],
     page_idx: int = 0,
-) -> tuple[dict[str, int] | None, int]:
-    """Detect and strictly validate the 17-column header row in an MOE PDF table.
+) -> tuple[dict[str, int] | None, tuple[tuple[str, str], ...] | None, int]:
+    """Detect and strictly validate the 2-tier 17-column header in an MOE PDF table.
 
-    Returns (col_map, header_end_row_index).
-    Raises ValueError if a header-like row deviates from known expected headers (AD-1).
+    Returns (col_map, header_sig, header_end_row_index).
+    Raises ValueError if a header-like row deviates from known expected 2-tier headers (AD-1 & AI).
     """
+    seen_upper_row = False
     for row_idx, row in enumerate(table[:5]):
         if not row:
             continue
         cells = [normalize_text(c) for c in row]
         if _is_moe_header_like_row(cells):
-            col_map = _parse_moe_header_row(row)
-            if col_map is None:
+            upper_row = table[row_idx - 1] if row_idx >= 1 else None
+            parsed = _parse_moe_header_pair(upper_row, row)
+            if parsed is None:
                 page_note = f" {page_idx}ページ目" if page_idx else ""
                 raise ValueError(
-                    f"環境省PDF{page_note}で見出し行の形式が想定と異なります: {cells!r}"
+                    f"環境省PDF{page_note}で見出し行（上段・下段の2段構成）の形式が想定と異なります: "
+                    f"upper={upper_row!r}, lower={cells!r}"
                 )
-            return col_map, row_idx + 1
+            return parsed[0], parsed[1], row_idx + 1
+        if _is_moe_upper_header_row(row):
+            seen_upper_row = True
 
-    return None, 0
+    if seen_upper_row:
+        page_note = f" {page_idx}ページ目" if page_idx else ""
+        raise ValueError(
+            f"環境省PDF{page_note}で上段見出し行を検出しましたが、対応する下段見出し行が欠落または不整合です"
+        )
+
+    return None, None, 0
 
 
 def _is_iwate_municipality_name(muni_raw: str) -> bool:
@@ -462,19 +588,38 @@ def parse_moe_pdf(
             raise ValueError("環境省PDFのページ数が0です")
 
         active_col_map: dict[str, int] | None = None
+        baseline_col_map: dict[str, int] | None = None
+        baseline_header_sig: tuple[tuple[str, str], ...] | None = None
         expected_col_count = 0
         total_national_rows = 0
         iwate_rows: list[dict[str, Any]] = []
 
         for page_idx, page in enumerate(pdf.pages, start=1):
             tables = page.extract_tables() or []
+            page_data_rows = 0
             for table in tables:
                 if not table:
                     continue
-                detected_map, start_row = _detect_moe_column_map(table, page_idx=page_idx)
+                detected_map, detected_sig, start_row = _detect_moe_column_map(
+                    table, page_idx=page_idx
+                )
                 if detected_map is not None:
-                    active_col_map = detected_map
-                    expected_col_count = len(table[start_row - 1])
+                    assert detected_sig is not None
+                    if baseline_col_map is None:
+                        baseline_col_map = detected_map
+                        baseline_header_sig = detected_sig
+                        active_col_map = detected_map
+                        expected_col_count = len(table[start_row - 1])
+                    else:
+                        if (
+                            detected_map != baseline_col_map
+                            or detected_sig != baseline_header_sig
+                            or len(table[start_row - 1]) != expected_col_count
+                        ):
+                            raise ValueError(
+                                f"環境省PDF {page_idx}ページ目の見出し構成（上段・下段の組または列順）が1ページ目と一致しません"
+                            )
+                        active_col_map = detected_map
                     rows_to_scan = table[start_row:]
                 elif active_col_map is not None:
                     # Continuation page without repeated header
@@ -482,22 +627,43 @@ def parse_moe_pdf(
                 else:
                     continue
 
+                pending_upper_row: list[str | None] | None = None
                 for row in rows_to_scan:
                     if not row:
                         continue
                     cells = [normalize_text(c) for c in row]
                     if not any(cells):
                         continue
-                    # AD-1: Strictly validate any repeated or mid-table 2nd-tier header row
+                    # AI: Track mid-table upper-tier header row; must be followed by matching lower header
+                    if _is_moe_upper_header_row(row):
+                        pending_upper_row = row
+                        continue
+                    # AD-1 & AI: Strictly validate any repeated or mid-table 2nd-tier header row
                     if _is_moe_header_like_row(cells):
-                        re_map = _parse_moe_header_row(row)
-                        if re_map is None:
+                        parsed_mid = _parse_moe_header_pair(pending_upper_row, row)
+                        pending_upper_row = None
+                        if parsed_mid is None:
                             raise ValueError(
-                                f"環境省PDF {page_idx}ページ目で見出し行の形式が想定と異なります: {cells!r}"
+                                f"環境省PDF {page_idx}ページ目で見出し行（上段・下段の2段構成）の形式が想定と異なります: {cells!r}"
+                            )
+                        re_map, re_sig = parsed_mid
+                        if (
+                            baseline_col_map is not None
+                            and (
+                                re_map != baseline_col_map
+                                or re_sig != baseline_header_sig
+                                or len(row) != expected_col_count
+                            )
+                        ):
+                            raise ValueError(
+                                f"環境省PDF {page_idx}ページ目の見出し構成（上段・下段の組または列順）が1ページ目と一致しません"
                             )
                         active_col_map = re_map
-                        expected_col_count = len(row)
                         continue
+                    if pending_upper_row is not None:
+                        raise ValueError(
+                            f"環境省PDF {page_idx}ページ目で上段見出し行の直後に下段見出し行がありません"
+                        )
                     if expected_col_count and len(row) != expected_col_count:
                         # Skip title/footer single-cell banners, but guard against column shift on data-like rows
                         non_empty = [c for c in cells if c]
@@ -525,6 +691,7 @@ def parse_moe_pdf(
                         continue
 
                     total_national_rows += 1
+                    page_data_rows += 1
                     pref = normalize_compact(cells[pref_idx])
                     if pref != "岩手県":
                         continue
@@ -645,6 +812,28 @@ def parse_moe_pdf(
                             "zone_lifted_status": zone_lifted["lifted_status"],
                             "zone_lifted_display": zone_lifted["lifted_display"],
                         }
+                    )
+
+                if pending_upper_row is not None:
+                    raise ValueError(
+                        f"環境省PDF {page_idx}ページ目で上段見出し行の直後に下段見出し行がありません"
+                    )
+
+            # AH: Cross-check extracted table data rows against page text on EVERY page
+            raw_page_text = page.extract_text()
+            if isinstance(raw_page_text, str) and raw_page_text.strip():
+                text_data_rows = _count_moe_text_data_rows(raw_page_text)
+                if page_data_rows == 0 and (
+                    text_data_rows > 0 or _page_text_looks_like_moe_table(raw_page_text)
+                ):
+                    raise ValueError(
+                        f"環境省PDF {page_idx}ページ目から表データ行を抽出できませんでしたが、"
+                        f"ページ内テキストにデータ行らしい記載があります（テキスト検出行数={text_data_rows}）"
+                    )
+                if text_data_rows > page_data_rows:
+                    raise ValueError(
+                        f"環境省PDF {page_idx}ページ目で表抽出データ行数({page_data_rows}件)が"
+                        f"ページ内テキスト上のデータ行数({text_data_rows}件)より少なく、一部行の抽出欠損が疑われます"
                     )
 
         if active_col_map is None:
