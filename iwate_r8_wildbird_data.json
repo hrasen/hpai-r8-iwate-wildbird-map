@@ -2,9 +2,9 @@
   "meta": {
     "season": "令和8年シーズン（2026〜2027）",
     "pref_source_url": "https://www.pref.iwate.jp/kurashikankyou/shizen/yasei/1049896/1102666.html",
-    "pref_updated_raw": "令和8年12月15日",
-    "pref_updated_label": "令和8年12月15日更新",
-    "pref_updated_date": "2026-12-15",
+    "pref_updated_raw": "令和8年12月17日",
+    "pref_updated_label": "令和8年12月17日更新",
+    "pref_updated_date": "2026-12-17",
     "moe_index_url": "https://www.env.go.jp/nature/dobutsu/bird_flu/",
     "moe_pdf_url": "https://www.env.go.jp/content/000438579.pdf",
     "moe_as_of_label": "12月16日現在",
@@ -21,8 +21,8 @@
       "listed_municipalities": 1
     },
     "warnings": [],
-    "updated_at": "2026-12-17T01:08:30+09:00",
-    "checked_at": "2026-12-17T08:09:04+09:00"
+    "updated_at": "2026-12-17T14:07:40+09:00",
+    "checked_at": "2026-12-17T14:07:40+09:00"
   },
   "cases": [
     {
@@ -56,7 +56,7 @@
         "moe": ""
       },
       "source_presence": "both",
-      "pref_last_seen_label": "令和8年12月15日更新",
+      "pref_last_seen_label": "令和8年12月17日更新",
       "moe_last_seen_label": "12月16日現在",
       "rapid_test_result": "簡易陽性",
       "rapid_test_date": "2026-12-10",
@@ -84,7 +84,7 @@
         "positive_count": 1,
         "rapid_test_result": "陽性",
         "gene_test_result": "陽性",
-        "pathogenicity_result": "高病原性 (H5亜型)",
+        "pathogenicity_result": "高病原性 (H5N1)",
         "zone_raw": "指定:12月10日 / 解除:1月6日(予定)",
         "zone_designated_raw": "12月10日",
         "zone_designated": "2026-12-10",
