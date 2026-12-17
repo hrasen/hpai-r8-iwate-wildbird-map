@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -76,17 +77,45 @@ def setup_logger() -> logging.Logger:
 logger = setup_logger()
 
 
+# 公開サイト（特に環境省）は GitHub Actions のIPに一時的に 403/429/5xx を返すことがある。
+# 一過性の拒否で失敗扱いにしないよう、待ち時間を伸ばしながら再試行する。
+RETRY_STATUS = {403, 408, 429, 500, 502, 503, 504}
+RETRY_WAITS = (15, 45, 90)
+
+
+def _get_with_retry(url: str, timeout: int) -> requests.Response:
+    attempts = len(RETRY_WAITS) + 1
+    for i in range(attempts):
+        try:
+            resp = requests.get(url, headers=REQUEST_HEADERS, timeout=timeout)
+            if resp.status_code in RETRY_STATUS and i < attempts - 1:
+                logger.warning(
+                    "HTTP %s for %s (attempt %d/%d), retrying in %ds",
+                    resp.status_code, url, i + 1, attempts, RETRY_WAITS[i],
+                )
+                time.sleep(RETRY_WAITS[i])
+                continue
+            resp.raise_for_status()
+            return resp
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if i >= attempts - 1:
+                raise
+            logger.warning(
+                "%s for %s (attempt %d/%d), retrying in %ds",
+                type(exc).__name__, url, i + 1, attempts, RETRY_WAITS[i],
+            )
+            time.sleep(RETRY_WAITS[i])
+    raise RuntimeError("unreachable")
+
+
 def fetch_text(url: str, timeout: int = 30) -> str:
-    resp = requests.get(url, headers=REQUEST_HEADERS, timeout=timeout)
-    resp.raise_for_status()
+    resp = _get_with_retry(url, timeout)
     resp.encoding = resp.apparent_encoding or "utf-8"
     return resp.text
 
 
 def fetch_bytes(url: str, timeout: int = 45) -> bytes:
-    resp = requests.get(url, headers=REQUEST_HEADERS, timeout=timeout)
-    resp.raise_for_status()
-    return resp.content
+    return _get_with_retry(url, timeout).content
 
 
 def _is_negative_or_indeterminate(text: str) -> bool:
